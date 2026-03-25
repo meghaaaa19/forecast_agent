@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Forecast Agent</title>
+  <link rel="stylesheet" href="/static/style.css?v=3" />
+  <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+
+<!-- ═══════════════════════════════════════════════════════
+     SIDEBAR
+════════════════════════════════════════════════════════ -->
+<aside class="sidebar" id="sidebar">
+  <div class="brand">
+    <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none"
+         stroke="#6EE7B7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+    </svg>
+    <span class="brand-name">Forecast Agent</span>
+  </div>
+
+  <nav class="steps-nav">
+    <button class="step-btn active" data-step="upload" id="nav-upload">
+      <span class="step-num">1</span>
+      <span class="step-label">Upload Dataset</span>
+    </button>
+    <div class="step-connector" id="conn-1"></div>
+    <button class="step-btn locked" data-step="diagnostics" id="nav-diagnostics">
+      <span class="step-num">2</span>
+      <span class="step-label">Diagnostics</span>
+    </button>
+    <div class="step-connector" id="conn-2"></div>
+    <button class="step-btn locked" data-step="query" id="nav-query">
+      <span class="step-num">3</span>
+      <span class="step-label">Forecast Query</span>
+    </button>
+    <div class="step-connector" id="conn-3"></div>
+    <button class="step-btn locked" data-step="results" id="nav-results">
+      <span class="step-num">4</span>
+      <span class="step-label">Results</span>
+    </button>
+  </nav>
+
+  <div class="sidebar-footer">
+    <div class="status-pill" id="status-pill">Ready</div>
+  </div>
+</aside>
+
+<!-- Mobile top bar -->
+<div class="mobile-topbar">
+  <button class="mobile-menu-btn" id="mobileMenuBtn">☰</button>
+  <span class="brand-name">Forecast Agent</span>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════
+     MAIN CONTENT
+════════════════════════════════════════════════════════ -->
+<main class="main-content" id="mainContent">
+
+  <!-- ──────────────────────── STEP 1 ──────────────────────── -->
+  <section class="step-section active" id="step-upload">
+    <div class="section-header">
+      <h1>Upload Dataset</h1>
+      <p class="subtitle">Upload an Excel file with a date column and one or more numeric series.</p>
+    </div>
+
+    <div class="upload-zone" id="uploadZone">
+      <input type="file" id="fileInput" accept=".xlsx,.xls" hidden />
+      <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none"
+           stroke="#6EE7B7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <polyline points="17 8 12 3 7 8"/>
+        <line x1="12" y1="3" x2="12" y2="15"/>
+      </svg>
+      <p class="upload-hint">Drag &amp; drop your Excel file here</p>
+      <p class="upload-sub">or</p>
+      <button class="btn btn-primary" id="browseBtn">Browse file</button>
+      <p class="upload-sub mt8" id="uploadFileName"></p>
+    </div>
+
+    <!-- Sheet selector -->
+    <div class="field-row hidden" id="sheetSelectorRow">
+      <label for="sheetSelect">Sheet</label>
+      <select id="sheetSelect" class="select"></select>
+    </div>
+
+    <div class="action-row">
+      <button class="btn btn-primary" id="loadPreviewBtn" disabled>Load Preview →</button>
+    </div>
+
+    <div id="previewSection" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2>Dataset Preview</h2>
+          <div class="meta-row" id="previewMeta"></div>
+        </div>
+        <div class="chip-container" id="columnChips"></div>
+        <div class="table-wrap" id="previewTableWrap"></div>
+      </div>
+
+      <div class="action-row">
+        <button class="btn btn-primary" id="goDiagnosticsBtn">Run Diagnostics →</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ──────────────────────── STEP 2 ──────────────────────── -->
+  <section class="step-section" id="step-diagnostics">
+    <div class="section-header">
+      <h1>Diagnostics</h1>
+      <p class="subtitle">Understand your data before forecasting.</p>
+    </div>
+
+    <div class="card" id="basicDiagCard">
+      <div class="card-header"><h2>Dataset Overview</h2></div>
+      <div id="basicDiagContent">
+        <div class="spinner-wrap"><div class="spinner"></div><p>Analysing…</p></div>
+      </div>
+    </div>
+
+    <div class="card hidden" id="missingCard">
+      <div class="card-header"><h2>Missing Values</h2></div>
+      <div id="missingContent"></div>
+    </div>
+
+    <div class="card hidden" id="colSelectCard">
+      <div class="card-header"><h2>Detailed Column Analysis</h2></div>
+      <p class="card-desc">Select a column to analyse outliers, trend, and seasonality.</p>
+      <div class="field-row">
+        <label for="diagColSelect">Column</label>
+        <select id="diagColSelect" class="select"></select>
+      </div>
+      <div class="field-row">
+        <label for="diagStrategySelect">Missing-value strategy to apply</label>
+        <select id="diagStrategySelect" class="select">
+          <option value="interpolate">Linear interpolation</option>
+          <option value="ffill">Forward fill</option>
+          <option value="bfill">Back fill</option>
+          <option value="mean">Column mean</option>
+          <option value="median">Column median</option>
+          <option value="drop">Drop rows</option>
+          <option value="ignore">None (keep gaps)</option>
+        </select>
+      </div>
+      <div class="field-row apply-all-row">
+        <label class="checkbox-label">
+          <input type="checkbox" id="applyAllColsCb" />
+          <span>Apply to <strong>all columns</strong> at once</span>
+        </label>
+      </div>
+      <div class="action-row">
+        <button class="btn btn-secondary" id="applyMissingBtn">Apply &amp; Preview →</button>
+        <button class="btn btn-primary" id="runFullDiagBtn">Analyse Column →</button>
+      </div>
+      <div class="hidden" id="missingApplyResult"></div>
+    </div>
+
+    <div class="hidden" id="fullDiagResults">
+      <div class="metrics-grid" id="diagMetrics"></div>
+
+      <div class="card">
+        <div class="card-header"><h2>Outlier Detection</h2></div>
+        <div id="outlierContent"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h2>Trend &amp; Seasonality Decomposition</h2></div>
+        <div id="decompositionContent"></div>
+      </div>
+
+      <div class="action-row">
+        <button class="btn btn-primary" id="goQueryBtn">Proceed to Forecast →</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ──────────────────────── STEP 3 ──────────────────────── -->
+  <section class="step-section" id="step-query">
+    <div class="section-header">
+      <h1>Forecast Query</h1>
+      <p class="subtitle">Describe what you want to forecast in plain language.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h2>Your Query</h2></div>
+      <div class="field-row">
+        <textarea id="queryInput" class="textarea" rows="3"
+          placeholder="e.g. forecast sales for the next 12 months, or predict all columns until December 2026"></textarea>
+      </div>
+      <div class="action-row">
+        <button class="btn btn-primary" id="interpretQueryBtn">Interpret Query →</button>
+      </div>
+    </div>
+
+    <!-- Interpretation result — override column/horizon buttons REMOVED -->
+    <div class="card hidden" id="interpretCard">
+      <div class="card-header"><h2>Interpretation</h2></div>
+      <div id="interpretContent"></div>
+      <div id="interpretActions" class="action-row">
+        <button class="btn btn-outline" id="editQueryBtn">Edit Query</button>
+        <button class="btn btn-outline" id="toggleColOverrideBtn">Override Column(s)</button>
+        <button class="btn btn-outline" id="toggleOverrideBtn">Override Horizon</button>
+        <label class="checkbox-label ci-toggle-label">
+          <input type="checkbox" id="includeCiCb" checked />
+          <span>Include confidence intervals</span>
+        </label>
+        <button class="btn btn-primary" id="confirmForecastBtn">Confirm &amp; Run Forecast →</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ──────────────────────── STEP 4 ──────────────────────── -->
+  <section class="step-section" id="step-results">
+    <div class="section-header">
+      <h1>Forecast Results</h1>
+      <p class="subtitle" id="resultsSubtitle">Showing forecast results.</p>
+    </div>
+
+    <div id="resultsLoading" class="spinner-wrap hidden">
+      <div class="spinner"></div><p>Running forecast models…</p>
+    </div>
+
+    <div id="resultsTabs" class="hidden">
+
+      <!-- ── Re-run card ── -->
+      <div class="card rerun-card" id="rerunCard">
+        <div class="card-header">
+          <h2>Not satisfied? Re-run with a different model</h2>
+        </div>
+        <div class="rerun-row">
+          <label class="rerun-label">Column:</label>
+          <select id="rerunColumnSelect" class="select rerun-select-col">
+            <option value="__all__">All Columns</option>
+          </select>
+          <label class="rerun-label">Model:</label>
+          <select id="rerunModelSelect" class="select rerun-select-model">
+            <option value="">Auto (best model)</option>
+            <option value="STLEnsemble">STL Ensemble ★ Seasonal</option>
+            <option value="SeasonalLinear">Seasonal Linear (Fourier) ★ Seasonal</option>
+            <option value="ETS">ETS (Exponential Smoothing)</option>
+            <option value="Prophet">Prophet</option>
+            <option value="AutoSARIMA">AutoSARIMA</option>
+            <option value="SARIMA">SARIMA</option>
+            <option value="SeasonalAutoARIMA">SeasonalAutoARIMA</option>
+            <option value="AutoARIMA">AutoARIMA</option>
+            <option value="ARIMA">ARIMA</option>
+            <option value="Naive">Naive</option>
+            <option value="SeasonalNaive">SeasonalNaive</option>
+          </select>
+          <button class="btn btn-primary" id="rerunBtn">Re-run →</button>
+        </div>
+      </div>
+
+      <div class="tab-strip">
+        <button class="tab-btn active" data-tab="forecast">Forecast</button>
+        <button class="tab-btn" data-tab="backtest">Backtest</button>
+        <button class="tab-btn" data-tab="models">Model Comparison</button>
+        <button class="tab-btn" data-tab="plots">Plots</button>
+        <button class="tab-btn" data-tab="explanation">Explanation</button>
+      </div>
+
+      <div class="tab-panel active" id="tab-forecast">
+        <div class="card">
+          <div class="card-header">
+            <h2>Forecast Table</h2>
+            <button class="btn btn-sm" id="downloadForecastBtn">Download Excel</button>
+          </div>
+          <div class="table-wrap" id="forecastTableWrap"></div>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-backtest">
+        <div class="card">
+          <div class="card-header"><h2>Backtest Results</h2></div>
+          <div class="table-wrap" id="backtestTableWrap"></div>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-models">
+        <div class="card">
+          <div class="card-header"><h2>Model Comparison</h2></div>
+          <div class="table-wrap" id="modelCompTableWrap"></div>
+        </div>
+      </div>
+
+      <div class="tab-panel" id="tab-plots">
+        <div id="plotGallery"></div>
+      </div>
+
+      <div class="tab-panel" id="tab-explanation">
+        <div class="card" id="explanationCard"></div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div class="toast hidden" id="toast"></div>
+<script src="/static/app.js?v=3"></script>
+</body>
+</html>

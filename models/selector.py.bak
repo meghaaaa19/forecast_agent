@@ -1,0 +1,551 @@
+import numpy as np
+import pandas as pd
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from models.naive import run_naive, run_seasonal_naive
+from models.arima import run_arima, run_auto_arima, run_seasonal_auto_arima
+from models.sarima import run_sarima, run_auto_sarima
+from models.ets import run_ets
+from models.prophet import run_prophet
+
+
+# -------------------------------------------------
+# Seasonal Period Helper
+# -------------------------------------------------
+
+def get_seasonal_period(freq):
+
+    if freq is None:
+        return None
+
+    if freq.startswith("M") or freq.startswith("MS"):
+        return 12
+    elif freq.startswith("Q"):
+        return 4
+    elif freq.startswith("W"):
+        return 52
+    elif freq.startswith("D"):
+        return 7
+    else:
+        return None
+
+
+# -------------------------------------------------
+# Composite Score
+# -------------------------------------------------
+
+def composite_score(mape, rmse, directional_acc,
+                    w_mape=0.60, w_rmse=0.25, w_dir=0.15,
+                    rmse_ref=1.0):
+    """
+    Lower composite → better model.
+
+    - MAPE component   : raw MAPE value (lower is better)
+    - RMSE component   : RMSE normalised by rmse_ref so it is unit-free
+    - Directional acc  : penalises models that consistently get the
+                         direction of change wrong (1 - acc, lower = better)
+
+    All weights sum to 1.  The function is dataset-agnostic because the
+    RMSE is normalised to the scale of the series before combining.
+    """
+    rmse_norm = (rmse / rmse_ref) * 100 if rmse_ref > 0 else rmse
+    dir_penalty = (1.0 - directional_acc) * 100
+    return w_mape * mape + w_rmse * rmse_norm + w_dir * dir_penalty
+
+
+def _directional_accuracy(y_true, y_pred):
+    """Fraction of steps where predicted direction == actual direction."""
+    if len(y_true) < 2:
+        return 0.5
+    actual_dir = np.sign(np.diff(y_true))
+    pred_dir   = np.sign(np.diff(y_pred))
+    return float(np.mean(actual_dir == pred_dir))
+
+
+# -------------------------------------------------
+# Model Registry
+# -------------------------------------------------
+
+MODEL_REGISTRY = {
+    "Naive":             run_naive,
+    "SeasonalNaive":     run_seasonal_naive,
+    "ARIMA":             run_arima,
+    "AutoARIMA":         run_auto_arima,
+    "SeasonalAutoARIMA": run_seasonal_auto_arima,
+    "SARIMA":            run_sarima,
+    "AutoSARIMA":        run_auto_sarima,
+    "ETS":               run_ets,
+    "Prophet":           run_prophet
+}
+
+
+# -------------------------------------------------
+# Series Regime Classification
+# -------------------------------------------------
+
+# Thresholds — calibrated for the Hyndman (1 - Var_R/Var_SR) metrics from STL.
+# These metrics produce higher values than the old correlation / variance-ratio
+# approach, so all thresholds are raised accordingly.
+_T_TREND      = 0.50   # |trend strength| above this → meaningful trend
+_T_SEASON     = 0.60   # seasonality strength above this → seasonal
+_T_SEASON_STR = 0.75   # above this → *strong* seasonality (Prophet trigger)
+_T_SHORT      = 24     # fewer obs → "short dataset" regime
+_T_LARGE      = 60     # more obs → large dataset (Prophet cost justified)
+
+
+def classify_series(diagnostics: dict, usable_length: int) -> str:
+    """
+    Assign one of five regimes from diagnostics.
+
+    Returns
+    -------
+    "no_pattern"   – near-zero trend and seasonality  → Naive / ETS
+    "trend_only"   – clear trend, weak seasonality     → ETS / ARIMA
+    "seasonal"     – moderate/strong seasonality       → SARIMA / Prophet / SeasonalNaive
+    "short"        – too few observations for complex models
+    "large"        – large dataset, any pattern        → all fast models + Prophet
+    """
+    t  = abs(diagnostics.get("trend_strength",      0.0) or 0.0)
+    s  =     diagnostics.get("seasonality_strength", 0.0) or 0.0
+
+    if usable_length < _T_SHORT:
+        return "short"
+    if usable_length >= _T_LARGE:
+        return "large"
+    if s >= _T_SEASON:
+        return "seasonal"
+    if t >= _T_TREND:
+        return "trend_only"
+    return "no_pattern"
+
+
+# -------------------------------------------------
+# Tiered Candidate Set  (diagnostics-driven)
+# -------------------------------------------------
+
+def get_candidates_for_regime(
+    regime: str,
+    seasonal_period,
+    usable_length: int,
+    allow_seasonal: bool,
+    diagnostics: dict,
+) -> list:
+    """
+    Return an ordered candidate list for the detected regime.
+
+    Tiers
+    -----
+    1. Baselines  – always fast; anchor the comparison floor
+    2. Fast models – ETS + AutoARIMA (stepwise=True makes pmdarima fast)
+    3. Optional   – Prophet only when data pattern + length justify the cost
+
+    Prophet is included only when:
+      - seasonality_strength > 0.5  OR  regime == "large"
+      - AND usable_length >= 2 * seasonal_period   (needs enough history)
+      - AND allow_seasonal is True
+    """
+    s         = diagnostics.get("seasonality_strength", 0.0) or 0.0
+    min_seas  = (seasonal_period or 12) * 2
+    has_seas  = allow_seasonal and seasonal_period is not None and usable_length >= min_seas
+    use_prophet = has_seas and (s >= _T_SEASON_STR or regime == "large")
+
+    # ── Regime-specific tiers ────────────────────────────────────────────
+
+    if regime == "short":
+        # Very little data — only baselines + ETS (low parameter count)
+        tier1 = ["Naive", "SeasonalNaive"] if has_seas else ["Naive"]
+        tier2 = ["ETS"]
+        tier3 = []
+
+    elif regime == "no_pattern":
+        # No trend, no seasonality — baselines + ETS sufficient
+        tier1 = ["Naive"]
+        tier2 = ["ETS", "AutoARIMA"]
+        tier3 = []
+
+    elif regime == "trend_only":
+        # Clear trend, no strong seasonality.
+        # Prophet excluded from initial pass for speed.
+        tier1 = ["Naive"]
+        tier2 = ["ETS", "AutoARIMA", "ARIMA"]
+        tier3 = ["AutoSARIMA", "SeasonalAutoARIMA"] if has_seas else []
+
+    elif regime == "seasonal":
+        # Moderate / strong seasonality.
+        # ETS and SeasonalNaive are the primary fast seasonal models.
+        # ARIMA family included as fallback but penalized in scoring.
+        # Prophet is NEVER in the initial candidate list — it's added
+        # as a fallback only if no fast model achieves < 15% MAPE.
+        tier1 = ["SeasonalNaive"] if has_seas else ["Naive"]
+        tier2 = ["ETS", "AutoARIMA", "ARIMA"]
+        tier3 = ["AutoSARIMA", "SeasonalAutoARIMA"] if has_seas else []
+
+    else:  # "large"
+        # Large dataset — all fast models compete.
+        # Prophet excluded from initial pass for speed; added as fallback.
+        tier1 = ["Naive", "SeasonalNaive"] if has_seas else ["Naive"]
+        tier2 = ["ETS", "AutoARIMA", "ARIMA"]
+        tier3 = ["AutoSARIMA", "SeasonalAutoARIMA"] if has_seas else []
+
+    candidates = tier1 + tier2 + tier3
+
+    # De-duplicate while preserving order
+    seen = set()
+    ordered = []
+    for m in candidates:
+        if m not in seen:
+            seen.add(m)
+            ordered.append(m)
+    return ordered
+
+
+# -------------------------------------------------
+# Trend-Direction Helpers
+# -------------------------------------------------
+
+def _series_trend_slope_pct(series_values):
+    """
+    Fit a simple linear regression on the series and return the slope as a
+    fraction of the series mean.  Positive = upward trend, negative = downward.
+    Returns 0.0 if there is insufficient data or the series is flat.
+    """
+    v = np.asarray(series_values, dtype=float)
+    v = v[np.isfinite(v)]
+    if len(v) < 6:
+        return 0.0
+    x = np.arange(len(v), dtype=float)
+    try:
+        slope = np.polyfit(x, v, 1)[0]
+        mean  = np.mean(v)
+        return float(slope / max(abs(mean), 1.0))
+    except Exception:
+        return 0.0
+
+
+def _forecast_slope_pct(forecast_values):
+    """
+    Return the total percentage change across the forecast horizon
+    (last value minus first, divided by first).
+    """
+    fc = np.asarray(forecast_values, dtype=float)
+    if len(fc) < 2:
+        return 0.0
+    return float((fc[-1] - fc[0]) / max(abs(fc[0]), 1.0))
+
+
+# -------------------------------------------------
+# Over-Smoothing Detection
+# -------------------------------------------------
+
+def _variation_ratio(values):
+    """
+    Measure how much a series oscillates relative to its linear trend.
+    A smooth trend line → near zero.  A seasonal/volatile series → higher.
+    """
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if len(v) < 4:
+        return 0.0
+    x = np.arange(len(v), dtype=float)
+    try:
+        coeffs = np.polyfit(x, v, 1)
+        detrended = v - np.polyval(coeffs, x)
+        scale = max(abs(np.mean(v)), 1.0)
+        return float(np.std(detrended) / scale)
+    except Exception:
+        return 0.0
+
+
+# -------------------------------------------------
+# Flat Forecast Detection
+# -------------------------------------------------
+
+def _is_flat_forecast(forecast_values, tol_ratio=0.001):
+    """
+    Returns True when all forecast steps carry essentially the same value —
+    i.e. the model produced a horizontal straight line.
+
+    Criterion: peak-to-peak range < 0.1 % of the forecast mean.
+    A well-fitted model on trending data will always exceed this threshold;
+    a degenerate random-walk / constant model will not.
+    """
+    if len(forecast_values) <= 1:
+        return False
+    ptp   = np.ptp(forecast_values)                    # max - min
+    scale = max(abs(float(np.mean(forecast_values))), 1.0)
+    return (ptp / scale) < tol_ratio
+
+
+# -------------------------------------------------
+# Single-model executor (used by ThreadPoolExecutor)
+# -------------------------------------------------
+
+def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
+                             freq, seasonal_period, allow_seasonal, rmse_ref,
+                             diagnostics=None):
+    """
+    Run one candidate model, score it, and return (summary_row, result_dict).
+    Returns None if the model fails, produces a flat forecast, or has infinite MAPE.
+    """
+    try:
+        model_fn = MODEL_REGISTRY[model_name]
+
+        if model_name == "Prophet":
+            result = model_fn(series_df, column, forecast_horizon, freq)
+        elif model_name in ["SARIMA", "AutoSARIMA"]:
+            result = model_fn(series_df, column, forecast_horizon, freq, seasonal_period)
+        elif model_name == "SeasonalNaive":
+            result = model_fn(series_df, column, forecast_horizon, freq, seasonal_period)
+        elif model_name == "ETS":
+            result = model_fn(series_df, column, forecast_horizon, freq, seasonal_period)
+        else:
+            result = model_fn(series_df, column, forecast_horizon, freq)
+
+        if result is None or "summary" not in result:
+            return None
+
+        # Reject flat forecasts — a model that predicts the same value for every
+        # future step is useless regardless of its backtest score.
+        fc_df = result.get("forecast", pd.DataFrame())
+        if not fc_df.empty and "Forecast" in fc_df.columns:
+            if _is_flat_forecast(fc_df["Forecast"].values):
+                return None
+
+        bt      = result.get("backtest", pd.DataFrame())
+        dir_acc = 0.5
+        if bt is not None and not bt.empty and "Actual" in bt.columns and "Predicted" in bt.columns:
+            dir_acc = _directional_accuracy(bt["Actual"].values, bt["Predicted"].values)
+
+        row      = result["summary"].copy()
+        mape_val = float(row["MAPE"].iloc[0])
+        rmse_val = float(row["RMSE"].iloc[0])
+
+        if np.isinf(mape_val) or np.isnan(mape_val):
+            return None
+
+        # -----------------------------------------------------------------
+        # Trend-direction consistency penalty
+        # -----------------------------------------------------------------
+        # If the historical series has a strong trend (|slope/mean| > 0.3 %
+        # per period) but this model's forecast moves in the *opposite*
+        # direction, inflate its effective MAPE by 60 %.  This stops
+        # trend-blind models (SeasonalNaive, plain Naive) from winning on
+        # clearly trending series just because the holdout window happened
+        # to be short / flat.  The penalty is purely for *ranking* — the
+        # displayed MAPE in the comparison table is still the raw value.
+        try:
+            hist_slope_pct = _series_trend_slope_pct(
+                series_df[column].dropna().values
+            )
+            fc_slope_pct   = _forecast_slope_pct(fc_df["Forecast"].values)
+            strong_trend   = abs(hist_slope_pct) > 0.003   # > 0.3 % per period
+            opposite_dir   = (
+                strong_trend
+                and abs(fc_slope_pct) > 0.005          # forecast not flat
+                and np.sign(hist_slope_pct) != np.sign(fc_slope_pct)
+            )
+            if opposite_dir:
+                mape_val = mape_val * 1.6
+        except Exception:
+            pass
+
+        # -----------------------------------------------------------------
+        # Over-smoothing penalty
+        # -----------------------------------------------------------------
+        # Two checks:
+        # A) Future forecast variation vs historical variation
+        # B) Backtest predicted variation vs backtest actual variation
+        # If the model produces smooth output on oscillating data, it is
+        # structurally unable to capture seasonality and should be penalised.
+        try:
+            hist_var = _variation_ratio(series_df[column].dropna().values)
+
+            # A — forecast smoothness
+            fc_var   = _variation_ratio(fc_df["Forecast"].values)
+            if hist_var > 0.01:
+                smoothness_ratio = fc_var / max(hist_var, 1e-9)
+                if smoothness_ratio < 0.30:
+                    mape_val = mape_val * 2.5   # forecast dramatically smoother
+                elif smoothness_ratio < 0.70:
+                    mape_val = mape_val * 1.5   # forecast notably smoother
+
+            # B — backtest smoothness: if predicted values are smooth but
+            #     actuals oscillate, the model misses the variation pattern
+            if bt is not None and not bt.empty and len(bt) >= 4:
+                bt_actual_var = _variation_ratio(bt["Actual"].values)
+                bt_pred_var   = _variation_ratio(bt["Predicted"].values)
+                if bt_actual_var > 0.01:
+                    bt_smooth_ratio = bt_pred_var / max(bt_actual_var, 1e-9)
+                    if bt_smooth_ratio < 0.30:
+                        mape_val = mape_val * 2.0
+                    elif bt_smooth_ratio < 0.50:
+                        mape_val = mape_val * 1.4
+        except Exception:
+            pass
+
+        # -----------------------------------------------------------------
+        # Seasonal regime preference (capped proportional penalty)
+        # -----------------------------------------------------------------
+        # When diagnostics detect meaningful seasonality, non-seasonal models
+        # get a moderate MAPE bump so seasonal models are preferred.
+        # Factor: 1.0 + 0.3 * seas_str → max 1.30x.  This is a tiebreaker
+        # that nudges selection toward seasonal models without the
+        # sledgehammer 1.99x penalty that previously killed all ARIMA wins.
+        _NON_SEASONAL = {"AutoARIMA", "ARIMA", "Naive"}
+        seas_str = (diagnostics or {}).get("seasonality_strength", 0.0) or 0.0
+        if seas_str > 0.40 and model_name in _NON_SEASONAL:
+            penalty_factor = 1.0 + 0.3 * seas_str   # 0.4→1.12, 0.65→1.195, 0.99→1.30
+            mape_val = mape_val * penalty_factor
+
+        row["DirectionalAcc"] = round(dir_acc, 4)
+        row["RankMAPE"] = round(mape_val, 4)  # penalized MAPE used for ranking
+        row["CompositeScore"] = round(
+            composite_score(mape_val, rmse_val, dir_acc, rmse_ref=rmse_ref), 4
+        )
+        result["summary"] = row
+        return row, result
+
+    except Exception:
+        return None
+
+
+# -------------------------------------------------
+# Main Selector Engine
+# -------------------------------------------------
+
+def select_and_run_models(series_df,
+                          column,
+                          forecast_horizon,
+                          freq,
+                          diagnostics,
+                          allow_seasonal=True):
+    """
+    Diagnostic-driven tiered model selection.
+
+    Pipeline
+    --------
+    1. classify_series() reads trend/seasonality/length diagnostics and
+       assigns one of five regimes: short | no_pattern | trend_only |
+       seasonal | large.
+    2. get_candidates_for_regime() returns an ordered, regime-specific
+       candidate list (Baselines → Fast models → Optional Prophet).
+       Only models appropriate for the detected pattern are submitted
+       \u2014 Prophet is skipped unless seasonality is strong or data is large.
+    3. All candidates run in parallel (ThreadPoolExecutor).
+    4. Flat forecasts are rejected before scoring.
+    5. Best model = lowest MAPE from the surviving, non-flat candidates.
+    """
+
+    seasonal_period = get_seasonal_period(freq)
+    usable_length   = len(series_df)
+
+    regime     = classify_series(diagnostics, usable_length)
+    candidates = get_candidates_for_regime(
+        regime, seasonal_period, usable_length, allow_seasonal, diagnostics
+    )
+    print(f"   [selector] regime={regime}  candidates={candidates}")
+
+    try:
+        rmse_ref = max(abs(series_df[column].mean()), 1.0)
+    except Exception:
+        rmse_ref = 1.0
+
+    results      = []
+    summary_rows = []
+
+    # Hard length gate for seasonal models — defence-in-depth in case
+    # get_candidates_for_regime already filtered them but a caller bypasses it.
+    def _eligible(name):
+        if name in ["SeasonalNaive", "SARIMA", "AutoSARIMA", "SeasonalAutoARIMA"]:
+            return seasonal_period is not None and usable_length >= 2 * seasonal_period
+        return True
+
+    eligible = [m for m in candidates if _eligible(m)]
+
+    # Run all eligible models in parallel.  statsmodels / pmdarima release the
+    # GIL during their LAPACK/Fortran calls, so threads give real concurrency.
+    # When many columns run in parallel at the outer level, limit model-level
+    # workers to avoid GIL contention (8 col × 4 model = 32 threads).
+    import os as _os
+    _max_model_workers = int(_os.environ.get("FORECAST_MODEL_WORKERS", 4))
+    with ThreadPoolExecutor(max_workers=min(len(eligible), _max_model_workers)) as executor:
+        futures = {
+            executor.submit(
+                _run_model_for_selection,
+                name, series_df, column, forecast_horizon,
+                freq, seasonal_period, allow_seasonal, rmse_ref,
+                diagnostics
+            ): name
+            for name in eligible
+        }
+        for future in as_completed(futures):
+            scored = future.result()
+            if scored is not None:
+                row, result = scored
+                summary_rows.append(row)
+                results.append(result)
+
+    if not results or not summary_rows:
+        return None
+
+    all_summaries = pd.concat(summary_rows, ignore_index=True)
+
+    if "MAPE" not in all_summaries.columns:
+        return None
+
+    # Rank by penalised MAPE (incorporates smoothness, trend-direction,
+    # and seasonal-regime penalties) then raw RMSE as tiebreaker.
+    # The raw MAPE column is preserved for display.
+    rank_col = "RankMAPE" if "RankMAPE" in all_summaries.columns else "MAPE"
+    all_summaries = (
+        all_summaries
+        .sort_values(by=[rank_col, "RMSE"], ascending=[True, True])
+        .reset_index(drop=True)
+    )
+
+    best_model_name = all_summaries.iloc[0]["Model"]
+
+    # -----------------------------------------------------------------
+    # Naive guard — trend-aware override
+    # -----------------------------------------------------------------
+    # SeasonalNaive and Naive repeat last-cycle values without any trend
+    # adjustment.  If the historical series has a meaningful trend they
+    # will systematically mis-forecast beyond the first season.
+    # When the selected winner is a naive baseline AND the series has a
+    # detectable trend, we override to the highest-ranked *non-naive*
+    # model that produced a valid result.
+    trend_strength = abs(diagnostics.get("trend_strength", 0.0) or 0.0)
+    if best_model_name in ("Naive", "SeasonalNaive") and trend_strength > 0.60:
+        non_naive = all_summaries[
+            ~all_summaries["Model"].isin(["Naive", "SeasonalNaive"])
+        ]
+        if not non_naive.empty:
+            best_rank_mape = float(all_summaries.iloc[0].get("RankMAPE", all_summaries.iloc[0]["MAPE"]))
+            alt_rank_mape  = float(non_naive.iloc[0].get("RankMAPE", non_naive.iloc[0]["MAPE"]))
+            # Only override if the alternative is within 20% of naive's score.
+            # If naive is genuinely much better, let it win.
+            if alt_rank_mape < best_rank_mape * 1.2:
+                alt_name   = non_naive.iloc[0]["Model"]
+                alt_result = next(
+                    (r for r in results
+                     if r["summary"]["Model"].iloc[0] == alt_name),
+                    None
+                )
+                if alt_result is not None:
+                    print(
+                        f"   [selector] naive-guard: overriding {best_model_name} "
+                        f"→ {alt_name} (trend_strength={trend_strength:.2f})"
+                    )
+                    best_model_name = alt_name
+
+    best_result = next(
+        r for r in results
+        if r["summary"]["Model"].iloc[0] == best_model_name
+    )
+
+    return {
+        "best_model_name":     best_model_name,
+        "best_result":         best_result,
+        "all_model_summaries": all_summaries,
+        "regime":              regime,
+    }

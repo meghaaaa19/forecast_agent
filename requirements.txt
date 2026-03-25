@@ -1,0 +1,14 @@
+pandas
+openpyxl
+xlsxwriter
+matplotlib
+statsmodels
+pmdarima
+prophet
+rapidfuzz
+google-generativeai
+python-dotenv
+fastapi
+uvicorn[standard]
+python-multipart
+aiofiles
