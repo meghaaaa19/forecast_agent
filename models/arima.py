@@ -255,8 +255,8 @@ def run_seasonal_auto_arima(series_df, column, forecast_horizon, freq):
 
     try:
         scout = auto_arima(train, seasonal=use_seasonal, m=m if use_seasonal else 1,
-                           max_p=3, max_q=3, max_d=1, max_P=1, max_Q=1, max_D=1,
-                           max_order=5, stepwise=True, with_intercept=True,
+                           max_p=5, max_q=5, max_d=1, max_P=2, max_Q=2, max_D=1,
+                           max_order=8, stepwise=True, with_intercept=True,
                            information_criterion="aicc", error_action="ignore",
                            suppress_warnings=True, n_jobs=1)
         p_ord = scout.order

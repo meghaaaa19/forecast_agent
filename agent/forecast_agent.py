@@ -48,6 +48,7 @@ from agent.horizon import (
     parse_horizon_from_query,
     compute_horizon_from_date
 )
+from agent.forecast_agent_explanation import generate_model_explanation
 
 
 # -------------------------------------------------
@@ -75,113 +76,6 @@ MODEL_REGISTRY = {
 # MODEL EXPLAINABILITY
 # -------------------------------------------------
 
-def generate_model_explanation(
-    comparison_df,
-    diagnostics,
-    best_model,
-    confidence_score,
-    forecast_table=None,
-    analyst_mode=False
-):
-    """
-    Generates production-ready explanation.
-
-    analyst_mode:
-        False → executive-friendly summary
-        True  → includes metrics + technical details
-    """
-
-    explanation_parts = []
-
-    # ------------------------------
-    # 1️⃣ Pattern Detection
-    # ------------------------------
-
-    seasonality = diagnostics.get("seasonality_strength", 0)
-    trend_strength = diagnostics.get("trend_strength", 0)
-
-    if seasonality > 0.6:
-        explanation_parts.append(
-            "Historical data exhibits a strong recurring seasonal pattern."
-        )
-    elif seasonality > 0.3:
-        explanation_parts.append(
-            "Moderate seasonal behavior is present in the historical data."
-        )
-    else:
-        explanation_parts.append(
-            "No strong seasonal patterns were detected in the historical series."
-        )
-
-    if trend_strength > 0.5:
-        explanation_parts.append(
-            "A noticeable trend is also present across periods."
-        )
-
-    # ------------------------------
-    # 2️⃣ Model Selection Logic
-    # ------------------------------
-
-    best_row = comparison_df.iloc[0]
-    best_mape = best_row["MAPE"]
-    best_rmse = best_row["RMSE"]
-
-    explanation_parts.append(
-        "Among the evaluated models, "
-        f"{best_model} demonstrated the most stable and accurate "
-        "backtest performance."
-    )
-
-    # ------------------------------
-    # 3️⃣ Confidence Layer
-    # ------------------------------
-
-    if confidence_score >= 85:
-        reliability_statement = "Forecast reliability is high based on historical validation."
-    elif confidence_score >= 65:
-        reliability_statement = "Forecast reliability is moderate; results should be interpreted with reasonable caution."
-    else:
-        reliability_statement = "Forecast reliability is relatively low; results should be used with caution."
-
-    explanation_parts.append(reliability_statement)
-
-    # ------------------------------
-    # 4️⃣ Forecast Behavior Insight
-    # ------------------------------
-
-    if forecast_table is not None and len(forecast_table) > 1:
-        forecast_values = forecast_table["Forecast"].values
-
-        growth = (forecast_values[-1] - forecast_values[0]) / max(abs(forecast_values[0]), 1)
-
-        if growth > 0.15:
-            explanation_parts.append(
-                "The projected values indicate a strong upward trajectory over the forecast horizon."
-            )
-        elif growth > 0.05:
-            explanation_parts.append(
-                "The forecast suggests a moderate upward trend over the upcoming periods."
-            )
-        elif growth < -0.10:
-            explanation_parts.append(
-                "The forecast indicates a downward trend across the projected horizon."
-            )
-        else:
-            explanation_parts.append(
-                "The forecast indicates relatively stable movement over the projected horizon."
-            )
-
-    # ------------------------------
-    # 5️⃣ Analyst Metrics (Optional)
-    # ------------------------------
-
-    if analyst_mode:
-        explanation_parts.append(
-            f"(Analyst Details: MAPE={best_mape:.2f}%, RMSE={best_rmse:,.0f})"
-        )
-
-    return " ".join(explanation_parts)
-
 
 # -------------------------------------------------
 # CONFIDENCE SCORING
@@ -196,6 +90,34 @@ def compute_confidence_score(mape):
     score = max(0, min(95, 100 - mape))
     return round(score, 2)
 
+
+# -------------------------------------------------
+# OUTLIER CLEANSING (FIX: MAPE)
+# -------------------------------------------------
+
+def _clean_outliers(df, column, freq, threshold=3.5):
+    """
+    Winsorize extreme outliers based on residual z-scores.
+    FMCG data often has promotional spikes that 'pull' the trend.
+    This 'cleans' the training data while leaving original actuals
+    for reporting.
+    """
+    from diagnostics.outliers import detect_outliers_residual
+    try:
+        results = detect_outliers_residual(df, column, freq, threshold=threshold)
+        if results["outlier_count"] == 0:
+            return df.copy()
+        
+        cleaned_df = df.copy()
+        for out in results["outlier_details"]:
+            date = out["date"]
+            # Replace extreme outlier with the 'expected' (seasonal+trend) level
+            cleaned_df.loc[cleaned_df["Period"] == date, column] = out["expected_value"]
+        
+        print(f"   [pipeline] Cleansed {results['outlier_count']} outlier(s) for higher accuracy")
+        return cleaned_df
+    except Exception:
+        return df.copy()
 
 # -------------------------------------------------
 # WALK-FORWARD CROSS-VALIDATION
@@ -420,23 +342,34 @@ def run_forecast_pipeline(
     """
 
     # =====================================================
-    # 1️⃣ Dynamic Per-Column Series Window
+    # 1️⃣ Core Preparation
     # =====================================================
+    model_df = series_df.copy()
+    model_df = model_df.sort_values("Period").reset_index(drop=True)
 
-    df = series_df.copy()
-    df = df.sort_values("Period").reset_index(drop=True)
+    # =====================================================
+    # 2️⃣ Frequency Detection
+    # =====================================================
+    freq = detect_frequency(model_df)
+    if freq is None:
+        raise ValueError("Unable to detect time frequency for this series.")
 
-    first_idx = df[column].first_valid_index()
-    last_idx = df[column].last_valid_index()
-
-    if first_idx is None or last_idx is None:
-        raise ValueError(f"No valid observations found for '{column}'.")
-
-    model_df = (
-        df.loc[first_idx:last_idx]
-        .dropna(subset=[column])
-        .reset_index(drop=True)
-    )
+    # =====================================================
+    # 3️⃣ Data Preparation & Cleansing
+    # =====================================================
+    # Use a 'clean' version for training (cleansed of extreme spikes)
+    # but keep the 'original' for final results and plots.
+    train_df = _clean_outliers(model_df, column, freq, threshold=3.8)
+    
+    # Trim to valid range for this column
+    val_mask = train_df[column].notna()
+    if val_mask.sum() < 6:
+        raise ValueError(f"Column '{column}' has fewer than 6 observations.")
+    
+    first_idx = val_mask.idxmax()
+    last_idx  = val_mask[::-1].idxmax()
+    train_df  = train_df.loc[first_idx:last_idx].reset_index(drop=True)
+    model_df  = model_df.loc[first_idx:last_idx].reset_index(drop=True)
 
     usable_length = len(model_df)
 
@@ -445,15 +378,6 @@ def run_forecast_pipeline(
             f"Insufficient data for '{column}'. "
             f"Need at least 6 observations, got {usable_length}."
         )
-
-    # =====================================================
-    # 2️⃣ Frequency Detection
-    # =====================================================
-
-    freq = detect_frequency(model_df)
-
-    if freq is None:
-        raise ValueError("Unable to detect time frequency.")
 
     # =====================================================
     # 3️⃣ Diagnostics
@@ -735,21 +659,25 @@ def run_forecast_pipeline(
     # =====================================================
 
     def _exec_model(name):
+        """
+        Executes model with CLEANED train_df.
+        Original model_df is preserved for indexing/plots.
+        """
         fn = MODEL_REGISTRY[name]
         if name == "Prophet":
-            return fn(model_df, column, user_forecast_horizon, freq)
+            return fn(train_df, column, user_forecast_horizon, freq)
         elif name in ["SARIMA", "AutoSARIMA"] and allow_seasonal:
-            return fn(model_df, column, user_forecast_horizon, freq, seasonal_period)
+            return fn(train_df, column, user_forecast_horizon, freq, seasonal_period)
         elif name == "ETS":
-            return fn(model_df, column, user_forecast_horizon, freq,
+            return fn(train_df, column, user_forecast_horizon, freq,
                       seasonal_period if allow_seasonal else None)
         elif name in ["STLEnsemble", "SeasonalLinear", "LightGBM", "SmartEnsemble"]:
-            return fn(model_df, column, user_forecast_horizon, freq,
+            return fn(train_df, column, user_forecast_horizon, freq,
                       seasonal_period if allow_seasonal else None)
         elif name == "SeasonalNaive" and allow_seasonal:
-            return fn(model_df, column, user_forecast_horizon, freq, seasonal_period)
+            return fn(train_df, column, user_forecast_horizon, freq, seasonal_period)
         else:
-            return fn(model_df, column, user_forecast_horizon, freq)
+            return fn(train_df, column, user_forecast_horizon, freq)
 
     from models.selector import _is_flat_forecast
 
@@ -826,7 +754,34 @@ def run_forecast_pipeline(
                 print(f"   [pipeline] Using blended forecast as primary: {blend_info}")
 
     # =====================================================
-    # 🔟 Confidence & Explainability
+    # 🔟 Non-Negativity & Safety Floor (FIX: Zeroes)
+    # =====================================================
+    if not final_result.get("forecast", pd.DataFrame()).empty:
+        fc_df = final_result["forecast"].copy()
+        raw_fc = fc_df["Forecast"].values
+        hist_mean = float(np.mean(hist_vals))
+
+        # Rule 1: Sales/Units cannot be negative
+        clamped_fc = np.maximum(raw_fc, 0.0)
+
+        # Rule 2: Safety Check — if the whole forecast is zero but history
+        # had volume, fallback to Seasonal Naive to avoid 'The Crash'
+        if np.max(clamped_fc) < 1e-3 and hist_mean > 1.0:
+            print(f"   [pipeline] Total crash to zero detected for '{column}' — falling back to Seasonal Naive")
+            try:
+                sn_res = run_seasonal_naive(model_df, column, user_forecast_horizon, freq, seasonal_period)
+                if sn_res and not sn_res["forecast"].empty:
+                    final_result = sn_res
+                    best_model_name = "SeasonalNaive (Safety Fallback)"
+                    clamped_fc = final_result["forecast"]["Forecast"].values
+            except Exception:
+                pass
+
+        fc_df["Forecast"] = clamped_fc.tolist()
+        final_result["forecast"] = fc_df
+
+    # =====================================================
+    # 1️⃣1️⃣ Confidence & Explainability
     # =====================================================
     confidence_score = compute_confidence_score(
         comparison_df.iloc[0]["MAPE"]
@@ -835,7 +790,10 @@ def run_forecast_pipeline(
         comparison_df,
         diagnostics,
         best_model_name,
-        confidence_score
+        confidence_score,
+        decomposition=diagnostics.get("decomposition"),
+        series_values=model_df[column].values,
+        forecast_table=final_result.get("forecast", pd.DataFrame())
     )
 
     

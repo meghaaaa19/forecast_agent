@@ -108,4 +108,5 @@ def run_full_diagnostics(series_df, column: str) -> dict:
         "is_stationary": is_stationary,
         "coefficient_of_variation": round(cv, 4),
         "acf_info": acf_info,
+        "decomposition": decomposition,
     }

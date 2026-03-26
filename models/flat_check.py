@@ -55,7 +55,7 @@ _RANGE_RATIO    = 0.05    # fc range < 5% of hist range = "flat line"
                           # (tightened from 0.10 — was catching low-seasonality
                           # series that have real but modest variation)
 _EXPLODE_HIGH   = 10.0    # fc value > 10× hist max = explosive
-_EXPLODE_LOW    = 0.10    # fc value < 10% of hist min = implosive
+_EXPLODE_LOW    = 0.0     # FIX: Allow valid product crashes / end-of-life drops
 
 
 def _quarter_sums(arr):

@@ -521,7 +521,9 @@ def _run_single_column_forecast(
     include_plots: bool = False,      # API flag — saves PNGs to ./plots/, returns paths
     include_explanation: bool = True,  # API flag — include explanation text in return dict
     diagnostics_cache: dict = None,   # pre-computed diagnostics for this column
-    forced_model: str = None          # user-chosen model name; skips auto-selection
+    forced_model: str = None,         # user-chosen model name; skips auto-selection
+    original_filename: str = None,
+    forecast_mode: str = "single"
 ) -> dict:
     """
     Runs the full pipeline for one column, displays results,
@@ -652,7 +654,9 @@ def _run_single_column_forecast(
             column=target_column,
             forecast_table=forecast_result["forecast_table"],
             backtest_table=forecast_result.get("backtest_table"),
-            include_ci=include_ci
+            include_ci=include_ci,
+            original_filename=original_filename,
+            forecast_mode=forecast_mode
         )
         print("   Exported:", export_path)
 
@@ -979,7 +983,9 @@ def run_forecasting_system(
             include_plots=include_plots,
             include_explanation=include_explanation,
             diagnostics_cache=_col_diag,
-            forced_model=forced_model
+            forced_model=forced_model,
+            original_filename=file_path,
+            forecast_mode=forecast_mode
         )
 
     # Always run multi-column forecasts in parallel regardless of interactive mode.
@@ -1004,14 +1010,15 @@ def run_forecasting_system(
                 evaluation_horizon=evaluation_horizon,
                 use_ensemble=use_ensemble,
                 include_ci=include_ci,
-                show_plots=False,          # inline rendering is not thread-safe
                 export_individually=not is_all_mode,
                 forecast_horizon_override=resolved_steps if target_date is None else None,
                 target_date_override=target_date,
-                include_plots=include_plots,
+                include_plots=True if is_all_mode else include_plots, 
                 include_explanation=include_explanation,
                 diagnostics_cache=_col_diag,
-                forced_model=forced_model
+                forced_model=forced_model,
+                original_filename=file_path,
+                forecast_mode=forecast_mode
             )
 
         max_workers = min(os.cpu_count() or 4, len(columns_to_forecast), 32)
@@ -1081,6 +1088,9 @@ def run_forecasting_system(
             include_ci=include_ci,
             dataset_last_date=last_date,
             best_model_map=_best_model_map,
+            original_filename=file_path,
+            forecast_mode=forecast_mode,
+            include_plots=True,
         )
         print(f"   Exported: {combined_export_path}")
 

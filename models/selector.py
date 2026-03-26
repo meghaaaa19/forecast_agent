@@ -1,19 +1,27 @@
 """
 selector.py  —  Model selection, scoring, and orchestration.
 
-Key fixes vs prior versions
-----------------------------
-1. _is_flat_forecast now uses the updated is_flat_or_constant_rate (Gate 0
-   explosive + per-year YoY Gate 2 + tighter std threshold Gate 4).
+CHANGES vs prior version
+-------------------------
+FIX 1 — recommend_models() is now diagnostics-driven instead of returning
+         the same three approved models every time.  Routing:
+           • Short series (< 2×sp or < 30 obs) → ETS + AutoARIMA + SeasonalLinear
+           • High seasonality (≥ 0.55)         → STLEnsemble + SmartEnsemble + SeasonalAutoARIMA
+           • Strong trend (|t| ≥ 0.60) + seas  → STLEnsemble + LightGBM + SmartEnsemble
+           • Stationary + weak seas/trend       → ETS + AutoARIMA + SmartEnsemble
+           • Default                            → LightGBM + SmartEnsemble + STLEnsemble
 
-2. Prophet is triggered when ALL fast models are rejected (flat, constant-rate,
-   or explosive) regardless of MAPE, AND when best MAPE > 8%.
+FIX 2 — compute_confidence_score() now uses four components:
+           ① Backtest MAPE accuracy  (0–50 pts)
+           ② CI width vs forecast level (0–15 pts)
+           ③ CV fold MAPE stability   (0–15 pts)
+           ④ Data quality penalty     (0–15 pts)
+         Cap: 85.  Previously was just 100 − mape, which was arithmetic nonsense.
 
-3. _quarterly_trend_flat wrapper updated to use the new flat_check.
-
-4. Decomposition quality: trend_strength/seasonality_strength come from
-   full_diagnostics (STL). Those are correct. The selector now correctly
-   handles the SIGNED trend_strength (uses abs() — unchanged).
+FIX 3 — build_trend_seasonal_blend() now blends at the STL COMPONENT level
+         (trend + seasonal decomposed from each forecast array) rather than
+         averaging two raw forecast arrays.  Falls back to array blend when
+         horizon < 2×sp.
 """
 
 import numpy as np
@@ -122,26 +130,93 @@ MODEL_REGISTRY = {
     "SmartEnsemble":    run_smart_ensemble,
 }
 
-
-# ── Model recommendation ──────────────────────────────────────────────────────
-
-# ── Approved model set (user-restricted) ─────────────────────────────────────
+# Fallback set — used when recommended candidates all fail
 _APPROVED_MODELS = ["LightGBM", "SmartEnsemble", "STLEnsemble"]
 
 
+# ── FIX 1: Diagnostics-driven model recommendation ───────────────────────────
+
 def recommend_models(diagnostics, allow_seasonal, usable_length, seasonal_period):
     """
-    Always returns exactly the three approved models:
-      LightGBM, SmartEnsemble, STLEnsemble
-    All three are run; best by RankMAPE wins.
+    Select the 3-model candidate set based on series characteristics.
+    All diagnostic signals from full_diagnostics are now used to route.
     """
+    sp   = seasonal_period or 12
+    diag = diagnostics or {}
+    seas       = float(diag.get("seasonality_strength", 0) or 0)
+    trend      = float(diag.get("trend_strength", 0) or 0)
+    stationary = bool(diag.get("is_stationary", False))
+
+    # Rule 1: short series — skip decomposition models
+    if not allow_seasonal or usable_length < max(2 * sp, 30):
+        return ["ETS", "AutoARIMA", "SeasonalLinear"]
+
+    # Rule 2: dominant seasonality
+    if seas >= 0.55:
+        return ["STLEnsemble", "SmartEnsemble", "SeasonalAutoARIMA"]
+
+    # Rule 3: strong trend with seasonality
+    if abs(trend) >= 0.60 and allow_seasonal:
+        return ["STLEnsemble", "LightGBM", "SmartEnsemble"]
+
+    # Rule 4: stationary / flat-trend, low seasonality
+    if stationary and seas < 0.30 and abs(trend) < 0.20:
+        return ["ETS", "AutoARIMA", "SmartEnsemble"]
+
+    # Rule 5: default
     return list(_APPROVED_MODELS)
 
 
-# ── Flat / explosive detection ────────────────────────────────────────────────
+# ── FIX 2: Multi-factor confidence score ─────────────────────────────────────
+
+def compute_confidence_score(mape, forecast_df=None, hist_series=None,
+                              cv_mapes=None, data_quality=None):
+    """
+    Multi-factor confidence score (0–85).
+
+    ① Accuracy   (0–50): 50 × max(0, 1 − mape/50)
+    ② CI width   (0–15): narrow CIs relative to forecast level
+    ③ CV stability(0–15): low std of fold MAPEs = stable model
+    ④ Data quality(0–15): penalise missing data
+
+    Cap at 85 to prevent false certainty.
+    """
+    # ① Accuracy
+    accuracy_pts = 50.0 * max(0.0, 1.0 - float(mape) / 50.0)
+
+    # ② CI width
+    ci_pts = 15.0
+    if forecast_df is not None and not forecast_df.empty:
+        if all(c in forecast_df.columns for c in ("Forecast", "Lower_CI", "Upper_CI")):
+            fc_vals  = forecast_df["Forecast"].values
+            ci_width = forecast_df["Upper_CI"].values - forecast_df["Lower_CI"].values
+            fc_mean  = float(np.mean(np.abs(fc_vals))) if len(fc_vals) > 0 else 1.0
+            if fc_mean > 1e-9:
+                avg_width_pct = float(np.mean(ci_width)) / fc_mean * 100
+                # CIs < 20% of level → 15 pts; > 80% → 0 pts
+                ci_pts = max(0.0, min(15.0, 15.0 * (1.0 - (avg_width_pct - 20.0) / 60.0)))
+
+    # ③ CV fold stability
+    cv_pts = 10.0
+    if cv_mapes is not None and len(cv_mapes) >= 2:
+        cv_arr = np.asarray(cv_mapes, dtype=float)
+        cv_arr = cv_arr[np.isfinite(cv_arr)]
+        if len(cv_arr) >= 2:
+            rel_std = float(np.std(cv_arr)) / max(float(np.mean(cv_arr)), 1e-9) * 100
+            cv_pts  = max(0.0, min(15.0, 15.0 * (1.0 - (rel_std - 10.0) / 40.0)))
+
+    # ④ Data quality
+    dq_pts = 15.0
+    if data_quality is not None:
+        missing_pct = float(data_quality.get("missing_pct", 0) or 0)
+        dq_pts = max(0.0, 15.0 - (missing_pct / 10.0) * 5.0)
+
+    return round(min(85.0, accuracy_pts + ci_pts + cv_pts + dq_pts), 1)
+
+
+# ── Flat / explosive detection (unchanged) ────────────────────────────────────
 
 def _quarterly_trend_flat(forecast_values, hist_values=None):
-    """Wrapper: returns True if forecast is flat, constant-rate, or explosive."""
     fc   = np.asarray(forecast_values, dtype=float)
     hist = (np.asarray(hist_values, dtype=float)
             if hist_values is not None else np.array([]))
@@ -150,7 +225,6 @@ def _quarterly_trend_flat(forecast_values, hist_values=None):
 
 
 def _forecast_flatness(forecast_values, hist_values):
-    """IQR-based detrended-std ratio: ~0 = flat, ~1 = like history."""
     fc   = np.asarray(forecast_values, dtype=float)
     hist = np.asarray(hist_values,     dtype=float)
     fc   = fc[np.isfinite(fc)]
@@ -173,28 +247,13 @@ def _forecast_flatness(forecast_values, hist_values):
     return 1.0 if hs < 0.005 else fs / max(hs, 1e-9)
 
 
-# ── Time-series Cross-Validation ──────────────────────────────────────────────
+# ── Time-series Cross-Validation (unchanged) ──────────────────────────────────
 
-# Models too slow or trivially simple to benefit from CV; use their single-split
-# backtest MAPE directly.
 _CV_SKIP_MODELS = {"Prophet", "Naive", "SeasonalNaive", "SmartEnsemble"}
 
 
 def _cv_score(model_name, series_df, column, forecast_horizon,
               freq, seasonal_period, allow_seasonal, n_splits=3):
-    """
-    Expanding-window time-series cross-validation.
-
-    Returns the average backtest MAPE across up to n_splits folds.
-    Each fold slices the series at a different endpoint, runs the model
-    (which does its own internal train/test split → backtest), and records
-    the returned MAPE.
-
-    cv_window  = max(6, min(12, n // 8))  periods per test fold
-    min_train  = max(2 × seasonal_period, 18)  minimum training rows
-
-    Returns np.inf for skipped models (Prophet / Naive) or on failure.
-    """
     if model_name in _CV_SKIP_MODELS:
         return np.inf
 
@@ -214,14 +273,12 @@ def _cv_score(model_name, series_df, column, forecast_horizon,
             fn = MODEL_REGISTRY[model_name]
             if model_name in ("ETS", "STLEnsemble", "SeasonalLinear", "LightGBM"):
                 res = fn(fold_df, column, cv_win, freq, sp)
-            elif model_name in ("SARIMA", "AutoSARIMA"):
-                if sp is None:
-                    continue
+            elif model_name in ("SARIMA", "AutoSARIMA", "SeasonalAutoARIMA"):
+                if sp is None: continue
                 res = fn(fold_df, column, cv_win, freq, sp)
             else:
                 res = fn(fold_df, column, cv_win, freq)
-            if res is None:
-                continue
+            if res is None: continue
             m = float(res["summary"]["MAPE"].iloc[0])
             if np.isfinite(m) and m < 500:
                 mapes.append(m)
@@ -232,57 +289,32 @@ def _cv_score(model_name, series_df, column, forecast_horizon,
 
 
 def _is_flat_forecast(forecast_values, hist_values):
-    """
-    True if forecast is flat, constant-rate, or explosive.
-
-    Gate 1 — IQR-based cyclical variation ratio < 0.02
-    Gate 2 — absolute range < 3% of historical range (very strict — only
-             catches truly flat lines, not low-seasonality series)
-    Gate 3+ — full flat_check (per-year YoY, rolling QoQ, explosive)
-
-    NOTE: For short evaluation horizons (< 24 steps), we only check
-    explosiveness.  The QoQ/YoY gates need multiple years of data.
-    """
     fc   = np.asarray(forecast_values, dtype=float)
     hist = np.asarray(hist_values,     dtype=float)
     fc   = fc[np.isfinite(fc)]
     hist = hist[np.isfinite(hist)]
     if len(fc) < 2 or len(hist) < 4: return False
-
-    # Explosive is an instant reject
     if is_explosive(fc, hist): return True
-
-    # For short horizons (evaluation window), only check explosive
-    # The flat_check gates need multi-year data to be meaningful
-    if len(fc) < 24:
-        return False
-
-    gate1 = _forecast_flatness(fc, hist) < 0.02   # truly horizontal only
-
+    if len(fc) < 24: return False
+    gate1 = _forecast_flatness(fc, hist) < 0.02
     hist_range = float(np.max(hist) - np.min(hist))
     fc_range   = float(np.max(fc)   - np.min(fc))
     gate2 = (fc_range / hist_range) < 0.03 if hist_range > 1e-9 else False
-
     gate3 = is_flat_or_constant_rate(fc, hist)
-
     return gate1 or gate2 or gate3
 
 
-# ── Single-model runner for selection ─────────────────────────────────────────
+# ── Single-model runner for selection (unchanged except SeasonalAutoARIMA added) ─
 
 def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
                              freq, seasonal_period, allow_seasonal, rmse_ref,
                              diagnostics=None, forced=False):
-    """
-    Run one model; return (summary_row, result) or None.
-    forced=True: user-chosen model — skip flat/constant-rate rejection.
-    """
     try:
         model_fn = MODEL_REGISTRY[model_name]
 
         if model_name == "Prophet":
             result = model_fn(series_df, column, forecast_horizon, freq)
-        elif model_name in ("SARIMA", "AutoSARIMA"):
+        elif model_name in ("SARIMA", "AutoSARIMA", "SeasonalAutoARIMA"):
             result = model_fn(series_df, column, forecast_horizon, freq, seasonal_period)
         elif model_name in ("SeasonalNaive", "ETS", "STLEnsemble", "SeasonalLinear",
                             "LightGBM", "SmartEnsemble"):
@@ -297,14 +329,12 @@ def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
         bt        = result.get("backtest", pd.DataFrame())
         hist_vals = series_df[column].dropna().values
 
-        # ── Reject bad forecasts (unless user forced this model) ──────────────
         if not forced and not fc_df.empty and "Forecast" in fc_df.columns:
             fc_vals = fc_df["Forecast"].values
             if _is_flat_forecast(fc_vals, hist_vals):
                 print(f"   [selector] REJECTED {model_name}: flat/constant-rate/explosive")
                 return None
 
-        # ── Compute backtest metrics ───────────────────────────────────────────
         dir_acc = smape_val = mae_val = mase_val = None
         if (bt is not None and not bt.empty
                 and "Actual" in bt.columns and "Predicted" in bt.columns):
@@ -335,24 +365,17 @@ def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
         rank_mape = mape_val
 
         if not forced:
-            # Only reject truly flat forecasts for long horizons
             if len(fc_vals_chk) >= 24 and (flatness < 0.02 or _quarterly_trend_flat(fc_vals_chk, hist_vals)):
                 print(f"   [selector] REJECTED {model_name} (flatness={flatness:.3f})")
                 return None
             elif flatness < 0.10 and seas_str > 0.30 and len(fc_vals_chk) >= 24:
                 rank_mape = mape_val * 1.5
-                print(f"   [selector] {model_name}: penalty 1.5× "
-                      f"(flatness={flatness:.3f}, seas={seas_str:.2f})")
 
-        # ── 3-fold expanding-window cross-validation ──────────────────────────
         cv_mape = _cv_score(model_name, series_df, column, forecast_horizon,
                             freq, seasonal_period, allow_seasonal)
         if np.isfinite(cv_mape):
             row["CV_MAPE"] = round(cv_mape, 4)
-            # Blend single-split and CV MAPE; CV is more robust across time windows
             rank_mape = 0.65 * rank_mape + 0.35 * cv_mape
-            print(f"   [selector] {model_name}: CV_MAPE={cv_mape:.2f}%  "
-                  f"rank_mape={rank_mape:.2f}%")
         else:
             row["CV_MAPE"] = None
 
@@ -372,13 +395,6 @@ def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
 
 def select_and_run_models(series_df, column, forecast_horizon, freq,
                           diagnostics, allow_seasonal=True):
-    """
-    Run 4 recommended models in parallel; escalate to Prophet when needed.
-
-    Prophet trigger conditions (any one is sufficient):
-      (a) ALL fast models rejected (flat / constant-rate / explosive)
-      (b) Best MAPE of accepted models > 8%
-    """
     seasonal_period = get_seasonal_period(freq)
     usable_length   = len(series_df)
 
@@ -399,16 +415,15 @@ def select_and_run_models(series_df, column, forecast_horizon, freq,
                     "STLEnsemble", "SeasonalLinear"):
             return (seasonal_period is not None
                     and usable_length >= 2 * seasonal_period)
-        if name == "LightGBM":
-            return usable_length >= 24
-        if name == "SmartEnsemble":
+        if name in ("LightGBM", "SmartEnsemble"):
             return usable_length >= 24
         return True
 
     eligible = [m for m in candidates if _eligible(m)]
     for bf in _APPROVED_MODELS:
         if len(eligible) >= 3: break
-        if bf not in eligible: eligible.append(bf)
+        if bf not in eligible and _eligible(bf):
+            eligible.append(bf)
 
     import os as _os
     _max_workers = int(_os.environ.get("FORECAST_MODEL_WORKERS", 4))
@@ -427,12 +442,10 @@ def select_and_run_models(series_df, column, forecast_horizon, freq,
                 summary_rows.append(row)
                 results.append(res)
 
-    # ── Hard fallback — re-run approved models forced (no flat-rejection) ────
     if not results:
-        print("   [selector] all approved models rejected — retrying forced (no flat check)")
+        print("   [selector] all recommended models rejected — retrying forced (no flat check)")
         for fb in _APPROVED_MODELS:
-            if not _eligible(fb):
-                continue
+            if not _eligible(fb): continue
             scored = _run_model_for_selection(
                 fb, series_df, column, forecast_horizon,
                 freq, seasonal_period, allow_seasonal, rmse_ref, diagnostics,
@@ -461,6 +474,92 @@ def select_and_run_models(series_df, column, forecast_horizon, freq,
         "all_model_summaries": all_summaries,
         "regime":              "recommended",
     }
+
+
+# ── FIX 3: Component-level trend-seasonal blend ───────────────────────────────
+
+def build_trend_seasonal_blend(series_df, column, comparison_df, freq,
+                               seasonal_period, allow_seasonal, horizon,
+                               diagnostics, _exec_fn):
+    """
+    Blend at the STL COMPONENT level.
+
+    Instead of averaging two raw forecast arrays (which can cancel each other's
+    seasonal peaks or produce incoherent shapes), we:
+    1. STL-decompose each model's forecast array into (trend, seasonal).
+    2. Blend trend components and seasonal components separately.
+    3. Recompose the blended components.
+
+    Falls back to the old array-level blend when horizon < 2×sp.
+    """
+    seas_str = float((diagnostics or {}).get("seasonality_strength", 0) or 0)
+    if seas_str < 0.15 or not allow_seasonal or seasonal_period is None:
+        return None, ""
+
+    sp    = seasonal_period
+    alpha = max(0.3, min(seas_str, 0.8))
+
+    _SEASONAL_MODELS = {"STLEnsemble", "SeasonalLinear", "ETS", "AutoSARIMA",
+                        "SARIMA", "SeasonalAutoARIMA", "SeasonalNaive", "Prophet",
+                        "SmartEnsemble"}
+    _TREND_MODELS    = {"ARIMA", "AutoARIMA", "SeasonalLinear", "Prophet",
+                        "STLEnsemble", "LightGBM", "SmartEnsemble"}
+
+    models_ranked   = [str(r["Model"]) for _, r in comparison_df.iterrows()]
+    best_seas_name  = next((m for m in models_ranked if m in _SEASONAL_MODELS), None)
+    best_trend_name = next((m for m in models_ranked if m in _TREND_MODELS), None)
+
+    if best_seas_name is None or best_trend_name is None:
+        return None, ""
+    if best_seas_name == best_trend_name:
+        return None, ""
+
+    try:
+        seas_result = _exec_fn(best_seas_name)
+        if seas_result is None: return None, ""
+        seas_fc = np.array(seas_result["forecast"]["Forecast"])
+        if len(seas_fc) != horizon: return None, ""
+    except Exception:
+        return None, ""
+
+    try:
+        trend_result = _exec_fn(best_trend_name)
+        if trend_result is None: return None, ""
+        trend_fc = np.array(trend_result["forecast"]["Forecast"])
+        if len(trend_fc) != horizon: return None, ""
+    except Exception:
+        return None, ""
+
+    # ── Component-level blend (preferred) ────────────────────────────────────
+    if horizon >= 2 * sp:
+        try:
+            from statsmodels.tsa.seasonal import STL as _STL
+
+            def _stl_decompose_fc(fc_arr):
+                r = _STL(fc_arr, period=sp, robust=False).fit()
+                return r.trend, r.seasonal
+
+            trend_s, seas_s = _stl_decompose_fc(seas_fc)
+            trend_t, seas_t = _stl_decompose_fc(trend_fc)
+
+            # alpha weights the seasonal model; (1-alpha) weights the trend model
+            blended = (alpha * trend_s + (1.0 - alpha) * trend_t) + \
+                      (alpha * seas_s  + (1.0 - alpha) * seas_t)
+
+            info = (f"Component blend: {alpha:.0%} {best_seas_name} + "
+                    f"{1-alpha:.0%} {best_trend_name} [STL component level]")
+            print(f"   [pipeline] {info}")
+            return blended.tolist(), info
+
+        except Exception as e:
+            print(f"   [pipeline] Component blend failed ({e}) — falling back to array blend")
+
+    # ── Array-level fallback ──────────────────────────────────────────────────
+    blended = alpha * seas_fc + (1.0 - alpha) * trend_fc
+    info    = (f"Array blend: {alpha:.0%} {best_seas_name} + "
+               f"{1-alpha:.0%} {best_trend_name}")
+    print(f"   [pipeline] {info}")
+    return blended.tolist(), info
 
 
 # ── Forced-model runner ────────────────────────────────────────────────────────

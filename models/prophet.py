@@ -2,9 +2,12 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_squared_error
 from prophet import Prophet
+import threading
 import warnings
 
 warnings.filterwarnings("ignore")
+
+_PROPHET_LOCK = threading.Lock()
 
 
 # -------------------------------------------------
@@ -91,7 +94,8 @@ def _tune_prophet_config(prophet_df: pd.DataFrame, freq: str) -> dict:
                         weekly_seasonality       = False,
                         daily_seasonality        = False,
                     )
-                    m.fit(train_tune)
+                    with _PROPHET_LOCK:
+                        m.fit(train_tune)
                     future = m.make_future_dataframe(periods=val_n, freq=freq)
                     fc     = m.predict(future)
                     pred   = fc["yhat"].iloc[-val_n:].values
@@ -178,7 +182,8 @@ def run_prophet(series_df,
             daily_seasonality   = False,
             **prophet_config
         )
-        model.fit(train_df)
+        with _PROPHET_LOCK:
+            model.fit(train_df)
 
         future_test   = model.make_future_dataframe(periods=test_size, freq=freq)
         forecast_test = model.predict(future_test)
@@ -198,7 +203,8 @@ def run_prophet(series_df,
             daily_seasonality   = False,
             **prophet_config
         )
-        final_model.fit(prophet_df)
+        with _PROPHET_LOCK:
+            final_model.fit(prophet_df)
 
         future_full   = final_model.make_future_dataframe(periods=forecast_horizon, freq=freq)
         forecast_full = final_model.predict(future_full)

@@ -107,8 +107,8 @@ def _make_growth_rates_sheet(workbook, col_data, ordered_columns, sorted_periods
         return
 
     # ── 1. Aggregate monthly values into quarterly and annual buckets ────
-    q_totals: dict = {}   # (year, quarter) → {col: sum}
-    y_totals: dict = {}   # year            → {col: sum}
+    q_totals: dict = {}      # (year, quarter) -> {"sum": float, "count": int}
+    y_totals: dict = {}      # year            -> {"sum": float, "count": int}
 
     for col in ordered_columns:
         for p in sorted_periods:
@@ -120,12 +120,18 @@ def _make_growth_rates_sheet(workbook, col_data, ordered_columns, sorted_periods
                 yr  = ts.year
                 qtr = (ts.month - 1) // 3 + 1   # 1–4
 
+                # Quarterly buckets
                 qk = (yr, qtr)
                 q_totals.setdefault(qk, {})
-                q_totals[qk][col] = q_totals[qk].get(col, 0.0) + float(d["value"])
+                d_q = q_totals[qk].setdefault(col, {"sum": 0.0, "count": 0})
+                d_q["sum"] += float(d["value"])
+                d_q["count"] += 1
 
+                # Annual buckets
                 y_totals.setdefault(yr, {})
-                y_totals[yr][col]  = y_totals[yr].get(col, 0.0) + float(d["value"])
+                d_y = y_totals[yr].setdefault(col, {"sum": 0.0, "count": 0})
+                d_y["sum"] += float(d["value"])
+                d_y["count"] += 1
             except Exception:
                 pass
 
@@ -142,13 +148,17 @@ def _make_growth_rates_sheet(workbook, col_data, ordered_columns, sorted_periods
                 continue
             row = [f"Q{q}-{yr} vs Q{q}-{prev_yr}"]
             for col in ordered_columns:
-                curr = q_totals[curr_k].get(col)
-                prev = q_totals[prev_k].get(col)
-                if curr is not None and prev is not None and abs(prev) > 1e-9:
-                    row.append((curr / prev) - 1.0)   # decimal: 0.075 → displayed as 7.5%
+                curr_d = q_totals[curr_k].get(col)
+                prev_d = q_totals[prev_k].get(col)
+                # Only compute if BOTH quarters are complete (3 months)
+                if (curr_d and prev_d and 
+                    curr_d["count"] == 3 and prev_d["count"] == 3 and
+                    abs(prev_d["sum"]) > 1e-9):
+                    row.append((curr_d["sum"] / prev_d["sum"]) - 1.0)
                 else:
                     row.append(None)
-            qoq_rows.append(row)
+            if any(v is not None for v in row[1:]):
+                qoq_rows.append(row)
 
     # ── 3. Annual YoY% rows (full calendar year) ────────────────────────
     all_years = sorted(y_totals)
@@ -157,13 +167,17 @@ def _make_growth_rates_sheet(workbook, col_data, ordered_columns, sorted_periods
         yr, prev_yr = all_years[i], all_years[i - 1]
         row = [f"{yr} vs {prev_yr}"]
         for col in ordered_columns:
-            curr = y_totals[yr].get(col)
-            prev = y_totals[prev_yr].get(col)
-            if curr is not None and prev is not None and abs(prev) > 1e-9:
-                row.append((curr / prev) - 1.0)
+            curr_d = y_totals[yr].get(col)
+            prev_d = y_totals[prev_yr].get(col)
+            # Only compute if BOTH years are complete (12 months)
+            if (curr_d and prev_d and 
+                curr_d["count"] == 12 and prev_d["count"] == 12 and
+                abs(prev_d["sum"]) > 1e-9):
+                row.append((curr_d["sum"] / prev_d["sum"]) - 1.0)
             else:
                 row.append(None)
-        yoy_rows.append(row)
+        if any(v is not None for v in row[1:]):
+            yoy_rows.append(row)
 
     if not qoq_rows and not yoy_rows:
         return
@@ -226,6 +240,8 @@ def export_forecast_report(
     output_directory="./outputs",
     plot_directory="./plots",
     best_model_name=None,
+    original_filename=None,
+    forecast_mode="single",
 ):
     """
     Corporate-ready export.
@@ -279,10 +295,16 @@ def export_forecast_report(
     last_forecast_date = pd.to_datetime(forecast_df["Period"].max()).strftime("%Y_%m")
     clean_column = clean_filename(column)
 
+    base_name = f"{clean_column}"
+    if original_filename:
+        # Extract name without ext
+        orig_clean = os.path.splitext(os.path.basename(original_filename))[0]
+        base_name = f"{orig_clean}_{clean_column}"
+
     filename = (
-        f"{clean_column}_{forecast_horizon}_Forecast_{last_forecast_date}.xlsx"
+        f"{base_name}_{forecast_horizon}_{forecast_mode.capitalize()}_{last_forecast_date}.xlsx"
         if forecast_horizon
-        else f"{clean_column}_Forecast_{last_forecast_date}.xlsx"
+        else f"{base_name}_{forecast_mode.capitalize()}_{last_forecast_date}.xlsx"
     )
 
     os.makedirs(output_directory, exist_ok=True)
@@ -325,6 +347,22 @@ def export_forecast_report(
     # ---------------------------------
     with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
         workbook = writer.book
+
+        # ── Sheet 0: Metadata ─────────────────────────────────────
+        meta_ws = workbook.add_worksheet("Summary Metadata")
+        _h = workbook.add_format({"bold": True, "bg_color": "#D9D9D9", "border": 1})
+        _n = workbook.add_format({"border": 1})
+        meta_ws.write(0, 0, "Field", _h)
+        meta_ws.write(0, 1, "Value", _h)
+        meta_ws.write(1, 0, "Original Source", _n)
+        meta_ws.write(1, 1, original_filename or "Interactive Session", _n)
+        meta_ws.write(2, 0, "Forecast Mode", _n)
+        meta_ws.write(2, 1, forecast_mode.capitalize(), _n)
+        meta_ws.write(3, 0, "Target Column", _n)
+        meta_ws.write(3, 1, column, _n)
+        meta_ws.write(4, 0, "Best Model Chosen", _n)
+        meta_ws.write(4, 1, best_model_name or "N/A", _n)
+        meta_ws.set_column(0, 1, 35)
 
         # Sheet 1: combined historical + forecast with amber highlight on forecast rows
         _write_sheet_with_highlight(
@@ -412,6 +450,10 @@ def export_all_columns_report(
     include_ci: bool = True,
     dataset_last_date=None,
     best_model_map: dict = None,
+    original_filename: str = None,
+    forecast_mode: str = "all",
+    include_plots: bool = True,
+    plot_directory: str = "./plots",
 ):
     """
     Writes all column forecasts into a SINGLE Excel workbook with TWO sheets:
@@ -523,6 +565,20 @@ def export_all_columns_report(
     with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
         workbook = writer.book
 
+        # ── Sheet 0: Metadata ─────────────────────────────────────
+        meta_ws = workbook.add_worksheet("Summary Metadata")
+        _mh = workbook.add_format({"bold": True, "bg_color": "#D9D9D9", "border": 1})
+        _mn = workbook.add_format({"border": 1})
+        meta_ws.write(0, 0, "Field", _mh)
+        meta_ws.write(0, 1, "Value", _mh)
+        meta_ws.write(1, 0, "Original Source", _mn)
+        meta_ws.write(1, 1, original_filename or "Interactive Session", _mn)
+        meta_ws.write(2, 0, "Forecast Mode", _mn)
+        meta_ws.write(2, 1, forecast_mode.capitalize(), _mn)
+        meta_ws.write(3, 0, "Metrics Forecasted", _mn)
+        meta_ws.write(3, 1, f"{len(ordered_columns)} columns", _mn)
+        meta_ws.set_column(0, 1, 35)
+
         # Sheet 1: wide combined table (historical + forecast) with amber highlight
         _write_sheet_with_highlight(
             workbook, "Forecast Data",
@@ -591,5 +647,25 @@ def export_all_columns_report(
             hist_row_count=_hist_row_count,
             col_offset=1,
         )
+
+        # Sheet 6: Plots (Side by Side)
+        if include_plots:
+            import re as _re
+            ws_plot = workbook.add_worksheet("Forecast Plots")
+            cur_r = 1
+            for res in results:
+                col = res["column"]
+                plots = res.get("plot_paths", {})
+                # Use future forecast plot primarily
+                p_path = plots.get("forecast")
+                if not p_path:
+                    # fallback to generating a quick one if missing
+                    # but if system_controller passed include_plots=True, they should exist
+                    continue
+                
+                ws_plot.write(cur_r, 1, f"Forecast: {col}", _mh)
+                ws_plot.insert_image(cur_r + 1, 1, p_path, {'x_scale': 0.7, 'y_scale': 0.7})
+                cur_r += 25  # spacing between plots
+            ws_plot.set_column(0, 10, 20)
 
     return output_path

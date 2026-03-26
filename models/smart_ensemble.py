@@ -36,9 +36,12 @@ from sklearn.metrics import mean_squared_error
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.holtwinters import ExponentialSmoothing as _ES
+import threading
 import warnings
 
 warnings.filterwarnings("ignore")
+
+_SMART_PROPHET_LOCK = threading.Lock()
 
 
 # -- Utilities -----------------------------------------------------------------
@@ -176,14 +179,16 @@ def _sarima_fc(values, horizon, sp):
     best_fc  = None
     best_aic = np.inf
     candidates = [
-        # D=1: seasonal differencing — good for strongly seasonal data
-        ((1, 1, 1), (1, 1, 0, sp), 'n'),
+        # D=1: strongly seasonal
+        ((1, 1, 1), (1, 1, 1, sp), 'n'),
+        ((2, 1, 1), (1, 1, 1, sp), 'n'),
         ((0, 1, 1), (0, 1, 1, sp), 'n'),
         ((1, 1, 0), (0, 1, 1, sp), 'n'),
-        # D=0: no seasonal differencing — more conservative, avoids quadratic drift
+        ((1, 1, 2), (0, 1, 1, sp), 'n'),
+        # D=0: conservative
         ((1, 1, 1), (1, 0, 0, sp), 'c'),
-        ((1, 1, 0), (1, 0, 0, sp), 'c'),
-        ((0, 1, 1), (0, 0, 1, sp), 'c'),
+        ((2, 1, 0), (1, 0, 0, sp), 'c'),
+        ((1, 1, 2), (0, 0, 1, sp), 'c'),
     ]
     for o, so, tr in candidates:
         try:
@@ -212,7 +217,8 @@ def _prophet_fc(dates, values, horizon, freq):
             daily_seasonality=False,
             seasonality_mode="multiplicative" if all_pos else "additive",
         )
-        m.fit(df_p)
+        with _SMART_PROPHET_LOCK:
+            m.fit(df_p)
         future = m.make_future_dataframe(periods=horizon, freq=freq)
         fc = m.predict(future)["yhat"].values[-horizon:]
         if np.all(np.isfinite(fc)):
@@ -251,132 +257,139 @@ def run_smart_ensemble(series_df, column, forecast_horizon, freq, seasonal_perio
     dates  = df["Period"].values
     n      = len(series)
 
-    test_size = min(12, n // 4)
-    if test_size < 3:
-        return _fail()
+    # -- Evaluation Folds (Rolling-Origin Backtest) ---------------------
+    # We use 2 folds (last cycle + cycle before) for weight stability.
+    test_size = min(12, n // 5)
+    folds = [
+        # Fold 1: last 12 months
+        (series[:-test_size], series[-test_size:]),
+        # Fold 2: 12 months prior
+        (series[:-2*test_size], series[-2*test_size:-test_size])
+    ] if n >= 3 * test_size else [(series[:-test_size], series[-test_size:])]
 
-    train     = series[:-test_size]
-    test_vals = series[-test_size:]
-
-    bt_fcs   = {}
     full_fcs = {}
     mapes    = {}
+    bt_blend_list = [] # needed for final MAPE
 
-    def _register(name, bt_fc, full_fc):
-        if bt_fc is None or full_fc is None:
-            return
-        bt_fc   = np.asarray(bt_fc,   dtype=float)
-        full_fc = np.asarray(full_fc, dtype=float)
-        if len(bt_fc) != test_size or len(full_fc) != forecast_horizon:
-            return
-        if not (np.all(np.isfinite(bt_fc)) and np.all(np.isfinite(full_fc))):
-            return
-        _, mape_ = _eval(test_vals, bt_fc)
-        if np.isfinite(mape_) and 0 < mape_ < 500:
-            bt_fcs[name]   = bt_fc
-            full_fcs[name] = full_fc
-            mapes[name]    = mape_
+    def _register(name, model_fn, *args):
+        f_mapes = []
+        try:
+            full_fc = model_fn(series, forecast_horizon, *args)
+            if full_fc is None or not np.all(np.isfinite(full_fc)): return
+            for f_train, f_test in folds:
+                bt_fc = model_fn(f_train, len(f_test), *args)
+                if bt_fc is not None and np.all(np.isfinite(bt_fc)):
+                    _, m_ = _eval(f_test, bt_fc)
+                    f_mapes.append(m_)
+            if f_mapes:
+                mean_mape = float(np.mean(f_mapes))
+                if 0 < mean_mape < 500:
+                    full_fcs[name] = full_fc
+                    mapes[name]    = mean_mape
+        except Exception: pass
 
-    _register("SeasonalNaive",
-              _seasonal_naive(train, test_size, sp),
-              _seasonal_naive(series, forecast_horizon, sp))
-
-    _register("HoltWinters",
-              _ets_hw(train, test_size, sp),
-              _ets_hw(series, forecast_horizon, sp))
-
-    _register("Holt",
-              _ets_holt(train, test_size),
-              _ets_holt(series, forecast_horizon))
-
-    _register("ARIMA",
-              _arima_fc(train, test_size),
-              _arima_fc(series, forecast_horizon))
+    _register("SeasonalNaive", _seasonal_naive, sp)
+    _register("HoltWinters",   _ets_hw, sp)
+    _register("Holt",          _ets_holt)
+    _register("ARIMA",         _arima_fc)
 
     if n >= 2 * sp + 10:
-        _register("SARIMA",
-                  _sarima_fc(train, test_size, sp),
-                  _sarima_fc(series, forecast_horizon, sp))
+        _register("SARIMA",    _sarima_fc, sp)
 
-    _register("Prophet",
-              _prophet_fc(dates[:-test_size], train, test_size, freq),
-              _prophet_fc(dates, series, forecast_horizon, freq))
+    try:
+        p_dates = pd.to_datetime(dates)
+        p_fc = _prophet_fc(p_dates, series, forecast_horizon, freq)
+        if p_fc is not None:
+             p_mapes = []
+             for f_t, f_v in folds:
+                 p_bt = _prophet_fc(p_dates[:len(f_t)], f_t, len(f_v), freq)
+                 if p_bt is not None:
+                     _, m_ = _eval(f_v, p_bt)
+                     p_mapes.append(m_)
+             if p_mapes:
+                 full_fcs["Prophet"] = p_fc
+                 mapes["Prophet"]    = float(np.mean(p_mapes))
+    except Exception: pass
 
     if not mapes:
         return _fail()
 
-    # ── Seasonal strength check ───────────────────────────────────────────
-    # If the series has strong seasonality, ensure seasonal models are never
-    # overwhelmed by non-seasonal ARIMA/Holt.  We measure seasonality as the
-    # peak-to-trough range relative to the series mean.
+    # Seasonal floor: for strongly seasonal series, ensure seasonal models
+    # collectively dominate.
     _s_range = float(np.max(series) - np.min(series))
     _s_mean  = float(np.mean(np.abs(series)))
-    _strong_seasonal = _s_mean > 1e-9 and (_s_range / _s_mean) > 0.40
+    # Relax threshold from 0.4 to 0.25 to catch more categories with real seasonal peaks
+    _strong_seasonal = _s_mean > 1e-9 and (_s_range / _s_mean) > 0.25
 
-    # Inverse-MAPE^2 weighted blend.
-    # Squaring more aggressively separates good from bad models.
-    # Floor of 0.25 guards against near-zero MAPE edge cases.
+    # Inverse-MAPE^2 weights
     weights = {name: 1.0 / max(mape ** 2, 0.25) for name, mape in mapes.items()}
 
-    # Seasonal floor: for strongly seasonal series, seasonal models collectively
-    # receive at least 40% of the total weight so their peaks aren't diluted away.
-    # Correct formula: target S / (S + N) = 0.40  =>  S = (0.40/0.60) * N
+    # Seasonal dominance: if the series is seasonal, we ensure seasonal models
+    # have at least 75% of total weight. Otherwise the 'smooth' ARIMA/Holt
+    # will average-away the peaks that clients value most.
     if _strong_seasonal:
-        _seas_names = [n for n in weights if n in ("SeasonalNaive", "HoltWinters")]
+        _seas_names = [n for n in weights if n in ("SeasonalNaive", "HoltWinters", "Prophet", "SARIMA")]
         _non_seas   = [n for n in weights if n not in _seas_names]
         if _seas_names and _non_seas:
             w_seas    = sum(weights[n] for n in _seas_names)
             w_nonseas = sum(weights[n] for n in _non_seas)
-            # After scaling seasonal weights by `scale`, new total = scale*w_seas + w_nonseas
-            # Target: scale*w_seas / (scale*w_seas + w_nonseas) = 0.40
-            # => scale = 0.40 * w_nonseas / (0.60 * w_seas)
-            target_seas = (0.40 / 0.60) * w_nonseas  # = (2/3) * w_nonseas
+            # Target weight S / (S + N) = 0.75  =>  S = 3 * N
+            target_seas = 3.0 * w_nonseas
             if w_seas < target_seas:
                 scale = target_seas / max(w_seas, 1e-12)
                 for nm in _seas_names:
                     weights[nm] *= scale
 
     total_w = sum(weights.values())
-
-    bt_blend   = np.asarray(
-        sum(weights[nm] * bt_fcs[nm]   for nm in weights) / total_w, dtype=float)
     full_blend = np.asarray(
         sum(weights[nm] * full_fcs[nm] for nm in weights) / total_w, dtype=float)
 
-    if not np.all(np.isfinite(full_blend)):
-        return _fail()
+    # Re-run backtest on THE most recent window for the summary plot/MAPE
+    f_train, f_test = folds[0]
+    bt_preds = []
+    for nm, w in weights.items():
+        try:
+             # Find model fn
+             if nm == "SeasonalNaive": m_fn, args = _seasonal_naive, (sp,)
+             elif nm == "HoltWinters": m_fn, args = _ets_hw, (sp,)
+             elif nm == "Holt":        m_fn, args = _ets_holt, ()
+             elif nm == "ARIMA":       m_fn, args = _arima_fc, ()
+             elif nm == "SARIMA":      m_fn, args = _sarima_fc, (sp,)
+             elif nm == "Prophet":     m_fn, args = _prophet_fc, (p_dates[:len(f_train)], freq)
+             else: continue
+             
+             p = m_fn(f_train, len(f_test), *args)
+             if p is not None: bt_preds.append(w * p)
+             else: total_w -= w # model failed on this specific window
+        except Exception: pass
+        
+    if not bt_preds or total_w <= 0: return _fail()
+    bt_blend = np.asarray(sum(bt_preds) / total_w, dtype=float)
 
-    rmse, mape = _eval(test_vals, bt_blend)
-    if not np.isfinite(mape) or mape > 500:
-        return _fail()
+    rmse, mape = _eval(f_test, bt_blend)
+    if not np.isfinite(mape) or mape > 500: return _fail()
 
-    res_std  = float(np.std(test_vals - bt_blend, ddof=1)) if test_size > 1 else 0.0
+    res_std  = float(np.std(f_test - bt_blend, ddof=1)) if len(f_test) > 1 else 0.0
     h_arr    = np.arange(1, forecast_horizon + 1, dtype=float)
     margin   = 1.96 * res_std * np.sqrt(h_arr)
     lower_ci = full_blend - margin
     upper_ci = full_blend + margin
-    # Sales cannot be negative: floor CI at 0 for all-positive series
-    if np.all(series > 0):
-        lower_ci = np.maximum(lower_ci, 0.0)
+    if np.all(series > 0): lower_ci = np.maximum(lower_ci, 0.0)
 
     fd = _future_dates(df["Period"].iloc[-1], forecast_horizon, freq)
-    td = df.iloc[-test_size:].reset_index(drop=True)
+    td = df.iloc[-len(f_test):].reset_index(drop=True)
 
     return {
-        "summary": pd.DataFrame({
-            "Model": ["SmartEnsemble"],
-            "RMSE":  [round(rmse, 4)],
-            "MAPE":  [round(mape, 4)],
-        }),
+        "summary": pd.DataFrame({"Model":["SmartEnsemble"],"RMSE":[round(rmse,4)],"MAPE":[round(mape,4)]}),
         "forecast": pd.DataFrame({
             "Future Period Dates": fd,
             "Forecast":  full_blend.tolist(),
             "Lower_CI":  lower_ci.tolist(),
-            "Upper_CI":  upper_ci.tolist(),
+            "Upper_CI":  upper_ci.tolist()
         }),
         "backtest": pd.DataFrame({
             "Period":    td["Period"].values,
             "Actual":    td[column].values,
-            "Predicted": bt_blend,
+            "Predicted": bt_blend
         }),
     }

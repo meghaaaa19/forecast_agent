@@ -236,30 +236,36 @@ def _best_trend_forecast(trend_series, horizon):
     w1 = 1.0 / max(top[0][0], 1e-9)
     w2 = 1.0 / max(top[1][0], 1e-9)
     total = w1 + w2
-    return (w1 * top[0][1] + w2 * top[1][1]) / total
+    blended = (w1 * top[0][1] + w2 * top[1][1]) / total
+
+    # Ensure trend doesn't 'crash' into negative/zero if the history was positive
+    if np.all(trend_series > 0):
+        # Allow it to drop, but set a floor at 1% of the mean level to keep it plausible
+        floor = 0.01 * float(np.mean(trend_series))
+        blended = np.maximum(blended, floor)
+
+    return blended
 
 
 def _weighted_seasonal_cycle(seas_comp, seasonal_period):
-    """70 % most-recent cycle + 30 % prior cycle for a smoother pattern."""
+    """90 % most-recent cycle + 10 % prior cycle to preserve peak amplitude."""
     if len(seas_comp) >= 2 * seasonal_period:
         recent = seas_comp[-seasonal_period:]
         prior  = seas_comp[-2 * seasonal_period:-seasonal_period]
-        return 0.70 * recent + 0.30 * prior
+        return 0.90 * recent + 0.10 * prior
     return seas_comp[-seasonal_period:].copy()
 
 
 def _stl_decompose(series, seasonal_period):
     """
     Run STL; return (trend, seasonal, residual).
-
-    WHY robust=False:
-    robust=True uses iterative LOESS re-weighting that treats large seasonal spikes
-    as 'outliers' and pushes them into the residual component.  For FMCG data the
-    spikes ARE the seasonality (Christmas, Easter) so we want the full amplitude
-    captured in the seasonal component, not discarded as noise.
-    robust=False also runs faster (no outer iterations).
+    We use a very long trend window (4 * seasonal_period + 1 = 49 months) to
+    ensure the trend remains a stable, strategic baseline that ignores
+    all seasonal and local fluctuations.
     """
-    stl = STL(series, period=seasonal_period, robust=False)
+    n = len(series)
+    t_win = min(max(2 * seasonal_period + 1, 49), n if n % 2 == 1 else n - 1)
+    stl = STL(series, period=seasonal_period, trend=t_win, robust=False)
     res = stl.fit()
     return res.trend, res.seasonal, res.resid
 
@@ -296,8 +302,23 @@ def _project_seasonal_multiplicative(series, trend_comp, trend_fc, horizon, seas
     for i in range(horizon):
         cycle_idx = i % seasonal_period
         fc_trend_level = abs(float(trend_fc[i]))
-        amp_scale = (fc_trend_level / hist_trend_level) ** 0.3
-        amp_scale = max(0.7, min(amp_scale, 1.5))
+        
+        # HYBRID SCALING: In strategic 5-year forecasts, peaks often maintain
+        # their absolute 'Mountain' size even if the 'Valley' sinks.
+        # We blend the multiplicative ratio (which drops with trend)
+        # with an absolute baseline (which stays constant).
+        
+        # Multiplicative part (shrinks with trend)
+        m_scale = (fc_trend_level / hist_trend_level) ** 0.85
+        
+        # Additive part (protects absolute size)
+        a_scale = 1.0 # 100% of historical absolute amplitude
+        
+        # Blend: more additive for long-horizon declines
+        blend_factor = 0.5 if fc_trend_level < hist_trend_level else 0.8
+        amp_scale = blend_factor * m_scale + (1.0 - blend_factor) * a_scale
+        
+        amp_scale = max(0.9, min(amp_scale, 2.5))
         projected[i] = last_ratios[cycle_idx] * amp_scale
     return projected
 

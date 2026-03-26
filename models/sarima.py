@@ -281,11 +281,11 @@ def run_auto_sarima(series_df, column, forecast_horizon, freq, seasonal_period):
             train,
             seasonal=True,
             m=seasonal_period,
-            max_p=3, max_q=3,
+            max_p=5, max_q=5,
             max_d=1,    # FIX: no over-differencing
-            max_P=1, max_Q=1,
+            max_P=2, max_Q=2,
             max_D=1,    # FIX: cap seasonal differencing
-            max_order=5,
+            max_order=8,
             stepwise=True,
             with_intercept=True,
             information_criterion="aicc",  # FIX: aicc better for samples <200
