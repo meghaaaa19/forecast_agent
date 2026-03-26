@@ -84,91 +84,159 @@ def _is_multiplicative(series, seasonal_comp, trend_comp):
     return trend_mean > 1e-9 and (seas_amp / trend_mean) > 0.15
 
 
+def _arima_trend(d):
+    """Return statsmodels-compatible trend string for ARIMA with integration d.
+    d=0 → 'c' (constant level); d=1 → 't' (constant drift); d≥2 → 'n'.
+    Rule: trend order must equal or exceed d to survive differencing.
+    """
+    if d == 0: return 'c'
+    if d == 1: return 't'
+    return 'n'
+
+
 def _best_trend_forecast(trend_series, horizon):
     """
-    Pick the best trend extrapolation by validating 3 methods against a
-    held-out window of the smooth STL trend component.
+    Collect ALL candidate trend forecasts, validate each on a held-out window,
+    return WEIGHTED BLEND of the top-2 (inverse-MAE weights).
 
-    Methods tried:
-      A) ARIMA variants  — captures autoregressive growth patterns
-      B) Holt linear ETS — double-exponential smoothing, no seasonal
-      C) Linear poly-fit — always works, even on very short series
+    Candidates:
+      A) ARIMA variants  — autoregressive + drift; trend param correct per d
+      B) Holt undamped   — current slope extrapolated (no flattening)
+      C) Linear poly-fit — full-history slope; always finite fallback
+      C2) Recent-window linear (last 18 / 24 months) — current momentum slope
+      D) Velocity AR(1)  — AR on monthly increments → dynamic QoQ rates
 
-    We refit the winner on the FULL trend series before forecasting.
-    Forecasting the *smooth* STL trend (not trend+residual) removes
-    noise from the ARIMA input, sharply improving backtest MAPE.
+    NOTE: Damped Holt is intentionally EXCLUDED.  For the STL trend (a smooth
+    signal) damped Holt always converges phi ≈ 0.99 (nearly undamped), yet at
+    long horizons (3+ years) its slope does decay toward zero, producing flat
+    forecasts.  On the STL trend there is no benefit over undamped Holt.
     """
-    n = len(trend_series)
+    n        = len(trend_series)
     val_size = max(3, min(8, n // 8))
     if n <= val_size + 4:
         val_size = max(2, n // 5)
 
     train_t = trend_series[:-val_size]
     val_t   = trend_series[-val_size:]
+    all_pos = bool(np.all(trend_series > 0))
 
     if len(train_t) < 4:
         x = np.arange(n, dtype=float)
         p = np.polyfit(x, trend_series, 1)
         return np.polyval(p, np.arange(n, n + horizon, dtype=float))
 
-    best_fc  = None
-    best_err = np.inf
-    all_pos  = bool(np.all(trend_series > 0))
+    candidates = []   # list of (validation_MAE, full_forecast_array)
 
-    def _candidate(fit_fn, fc_fn):
-        """Try fit on train → eval on val → if best, refit on full series."""
-        nonlocal best_fc, best_err
+    def _try(fit_fn, fc_fn):
         try:
-            m_tr   = fit_fn(train_t)
-            pred   = np.asarray(fc_fn(m_tr, val_size))
+            m_tr = fit_fn(train_t)
+            pred = np.asarray(fc_fn(m_tr, val_size))
             if not np.all(np.isfinite(pred)):
                 return
             err = float(np.mean(np.abs(val_t - pred)))
-            if err < best_err:
-                m_full = fit_fn(trend_series)
-                fc     = np.asarray(fc_fn(m_full, horizon))
-                if np.all(np.isfinite(fc)):
-                    best_err = err
-                    best_fc  = fc
+            m_full = fit_fn(trend_series)
+            fc = np.asarray(fc_fn(m_full, horizon))
+            if np.all(np.isfinite(fc)):
+                candidates.append((err, fc))
         except Exception:
             pass
 
-    # A) ARIMA variants on smooth trend
-    for order in [(1, 1, 1), (0, 1, 1), (1, 1, 0), (2, 1, 1), (1, 0, 0)]:
-        _candidate(
-            lambda d, o=order: ARIMA(d, order=o, trend="c").fit(),
+    # A) ARIMA variants — trend param matched to d so statsmodels doesn't reject
+    for order in [(1,1,1), (0,1,1), (1,1,0), (2,1,1), (1,0,0), (0,1,2)]:
+        d = order[1]
+        _try(
+            lambda data, o=order, tr=_arima_trend(order[1]): ARIMA(data, order=o, trend=tr).fit(),
             lambda m, s: np.array(m.forecast(steps=s)),
         )
 
-    # B) Holt linear trend (no seasonal)  — very effective on smooth trends
+    # B) Holt undamped — smooth linear extrapolation of current slope
     for tt in (["add", "mul"] if all_pos else ["add"]):
-        _candidate(
+        _try(
             lambda d, t=tt: _ES(
-                d, trend=t, initialization_method="estimated"
+                d, trend=t, damped_trend=False, initialization_method="estimated"
             ).fit(optimized=True),
             lambda m, s: np.array(m.forecast(s)),
         )
 
-    # C) Linear extrapolation — simple but always finite
+    # C) Linear poly-fit over full history
     try:
-        xtr = np.arange(len(train_t), dtype=float)
-        ptr = np.polyfit(xtr, train_t, 1)
-        pred_v = np.polyval(ptr, np.arange(len(train_t),
-                                           len(train_t) + val_size, dtype=float))
+        xtr   = np.arange(len(train_t), dtype=float)
+        ptr   = np.polyfit(xtr, train_t, 1)
+        pred_v = np.polyval(ptr, np.arange(len(train_t), len(train_t) + val_size, dtype=float))
         err = float(np.mean(np.abs(val_t - pred_v)))
-        if err < best_err:
-            xf = np.arange(n, dtype=float)
-            pf = np.polyfit(xf, trend_series, 1)
-            fc = np.polyval(pf, np.arange(n, n + horizon, dtype=float))
-            if np.all(np.isfinite(fc)):
-                best_err = err
-                best_fc  = fc
+        xf  = np.arange(n, dtype=float)
+        pf  = np.polyfit(xf, trend_series, 1)
+        fc  = np.polyval(pf, np.arange(n, n + horizon, dtype=float))
+        if np.all(np.isfinite(fc)):
+            candidates.append((err, fc))
     except Exception:
         pass
 
-    if best_fc is None:
-        best_fc = np.full(horizon, float(trend_series[-1]))
-    return best_fc
+    # C2) Recent-window linear (18 / 24 months) — captures current momentum
+    for win in [18, 24]:
+        if len(train_t) > win + val_size:
+            try:
+                recent_tr = train_t[-win:]
+                xtr = np.arange(len(recent_tr), dtype=float)
+                ptr = np.polyfit(xtr, recent_tr, 1)
+                pred_v = np.polyval(
+                    ptr, np.arange(len(recent_tr), len(recent_tr) + val_size, dtype=float))
+                err = float(np.mean(np.abs(val_t - pred_v)))
+                recent_full = trend_series[-win:]
+                xf  = np.arange(len(recent_full), dtype=float)
+                pf  = np.polyfit(xf, recent_full, 1)
+                fc  = trend_series[-1] + pf[0] * np.arange(1, horizon + 1, dtype=float)
+                if np.all(np.isfinite(fc)):
+                    candidates.append((err, fc))
+            except Exception:
+                pass
+
+    # D) Velocity model — AR(1) on monthly increments → dynamic QoQ rates
+    try:
+        velocity_tr  = np.diff(train_t)
+        n_vel = len(velocity_tr)
+        v_val_size = max(2, val_size - 1)
+        if n_vel >= 8 and n_vel > v_val_size + 4:
+            v_train = velocity_tr[:-v_val_size]
+            v_val   = velocity_tr[-v_val_size:]
+            best_vel_fc  = None
+            best_vel_err = np.inf
+            for v_order in [(1, 0, 0), (2, 0, 0), (1, 0, 1)]:
+                try:
+                    mv = ARIMA(v_train, order=v_order, trend="c").fit()
+                    pv = np.array(mv.forecast(steps=v_val_size))
+                    ev = float(np.mean(np.abs(v_val - pv)))
+                    if ev < best_vel_err:
+                        best_vel_err = ev
+                        mv2 = ARIMA(velocity_tr, order=v_order, trend="c").fit()
+                        best_vel_fc = np.array(mv2.forecast(steps=horizon))
+                except Exception:
+                    pass
+            if best_vel_fc is not None and np.all(np.isfinite(best_vel_fc)):
+                level_start = float(train_t[-1])
+                integrated_val = level_start + np.cumsum(best_vel_fc[:v_val_size])
+                n_cmp = min(len(integrated_val), len(val_t))
+                err_level = float(np.mean(np.abs(val_t[:n_cmp] - integrated_val[:n_cmp])))
+                fc_vel = trend_series[-1] + np.cumsum(best_vel_fc[:horizon])
+                last = abs(trend_series[-1]) if abs(trend_series[-1]) > 1e-9 else 1.0
+                fc_vel = np.clip(fc_vel, -4 * last, 4 * last)
+                if np.all(np.isfinite(fc_vel)):
+                    candidates.append((err_level, fc_vel))
+    except Exception:
+        pass
+
+    if not candidates:
+        return np.full(horizon, float(trend_series[-1]))
+
+    # Sort by validation MAE; blend top-2 with inverse-MAE weights.
+    candidates.sort(key=lambda x: x[0])
+    top = candidates[:2]
+    if len(top) == 1 or top[0][0] < 1e-12:
+        return top[0][1]
+    w1 = 1.0 / max(top[0][0], 1e-9)
+    w2 = 1.0 / max(top[1][0], 1e-9)
+    total = w1 + w2
+    return (w1 * top[0][1] + w2 * top[1][1]) / total
 
 
 def _weighted_seasonal_cycle(seas_comp, seasonal_period):
@@ -181,8 +249,17 @@ def _weighted_seasonal_cycle(seas_comp, seasonal_period):
 
 
 def _stl_decompose(series, seasonal_period):
-    """Run STL; return (trend, seasonal, residual)."""
-    stl = STL(series, period=seasonal_period, robust=True)
+    """
+    Run STL; return (trend, seasonal, residual).
+
+    WHY robust=False:
+    robust=True uses iterative LOESS re-weighting that treats large seasonal spikes
+    as 'outliers' and pushes them into the residual component.  For FMCG data the
+    spikes ARE the seasonality (Christmas, Easter) so we want the full amplitude
+    captured in the seasonal component, not discarded as noise.
+    robust=False also runs faster (no outer iterations).
+    """
+    stl = STL(series, period=seasonal_period, robust=False)
     res = stl.fit()
     return res.trend, res.seasonal, res.resid
 
@@ -309,6 +386,9 @@ def run_stl_ensemble(series_df, column, forecast_horizon, freq, seasonal_period=
         margin   = 1.96 * res_std * np.sqrt(h_arr)
         lower_ci = future_forecast - margin
         upper_ci = future_forecast + margin
+        # Sales cannot be negative: floor CI at 0 for all-positive series
+        if np.all(series > 0):
+            lower_ci = np.maximum(lower_ci, 0.0)
 
     except Exception:
         return _fail()

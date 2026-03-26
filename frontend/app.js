@@ -1044,6 +1044,8 @@ function buildExplanationCard(data, intent, isSingle) {
 
   // Model selection rationale: decode common model names
   const modelRationale = {
+    SmartEnsemble: "Smart Ensemble combines the top-performing models (ETS, AutoSARIMA, LightGBM, AutoARIMA) using inverse-MAPE weighting — models with lower error get higher weight. This produces forecasts that capture both trend evolution AND seasonal shape simultaneously, ensuring year-over-year growth varies naturally rather than repeating the same cycle.",
+    LightGBM: "LightGBM uses gradient-boosted decision trees with rich feature engineering: lag values (t-1 to t-12), rolling means/stds (3, 6, 12-period windows), month-of-year, quarter, and YoY growth features. Excellent for FMCG data with non-linear demand patterns, promotional effects, and irregular seasonal shapes.",
     STLEnsemble: "STL Ensemble decomposes your historical data into Trend + Seasonal + Residual using STL (Seasonal-Trend decomposition via LOESS), forecasts the deseasonalized trend with ARIMA, then replays your exact historical seasonal shape — scaled forward. Best choice for FMCG data with strong, repeating seasonal peaks.",
     SeasonalLinear: "Seasonal Linear Regression fits a Ridge regression with Fourier (sine/cosine) features that encode the average month-by-month seasonal pattern across all historical years. Complements STL Ensemble — STL replays the last cycle; SeasonalLinear learns the average pattern from all years.",
     SeasonalNaive: "SeasonalNaive repeats the same-period value from the prior cycle. It is chosen when strong recurring seasonality dominates the series and no additional trend model improves accuracy in backtesting.",

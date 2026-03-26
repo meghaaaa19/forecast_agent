@@ -84,6 +84,137 @@ def _write_sheet_with_highlight(workbook, sheet_name, hist_rows, fc_rows, col_he
     return worksheet
 
 
+def _make_growth_rates_sheet(workbook, col_data, ordered_columns, sorted_periods,
+                             sheet_name="Growth Rates",
+                             data_sheet_name="Forecast Data",
+                             hist_row_count=0,
+                             col_offset=1):
+    """
+    Write a 'Growth Rates' worksheet with:
+      • Quarterly YoY%  — same-named quarter compared year-over-year
+                          e.g. Q1-2025 sum / Q1-2024 sum − 1
+      • Annual YoY%     — full calendar-year sum compared year-over-year
+                          e.g. 2025 sum / 2024 sum − 1
+
+    Values are written with Excel's 0.0% format; green fill = positive growth,
+    red fill = negative growth.
+
+    col_data        : {col_name: {Timestamp: {'value': float, ...}}}
+    ordered_columns : column names (defines display order)
+    sorted_periods  : sorted list of Timestamps (historical + forecast)
+    """
+    if not ordered_columns:
+        return
+
+    # ── 1. Aggregate monthly values into quarterly and annual buckets ────
+    q_totals: dict = {}   # (year, quarter) → {col: sum}
+    y_totals: dict = {}   # year            → {col: sum}
+
+    for col in ordered_columns:
+        for p in sorted_periods:
+            d = col_data.get(col, {}).get(p)
+            if not d or d.get("value") is None:
+                continue
+            try:
+                ts  = pd.Timestamp(p)
+                yr  = ts.year
+                qtr = (ts.month - 1) // 3 + 1   # 1–4
+
+                qk = (yr, qtr)
+                q_totals.setdefault(qk, {})
+                q_totals[qk][col] = q_totals[qk].get(col, 0.0) + float(d["value"])
+
+                y_totals.setdefault(yr, {})
+                y_totals[yr][col]  = y_totals[yr].get(col, 0.0) + float(d["value"])
+            except Exception:
+                pass
+
+    # ── 2. Quarterly YoY% rows (same quarter, year-over-year) ───────────
+    q_years_present = sorted({k[0] for k in q_totals})
+    qoq_rows = []
+    for yr in q_years_present:
+        prev_yr = yr - 1
+        if prev_yr not in q_years_present:
+            continue
+        for q in range(1, 5):
+            curr_k, prev_k = (yr, q), (prev_yr, q)
+            if curr_k not in q_totals or prev_k not in q_totals:
+                continue
+            row = [f"Q{q}-{yr} vs Q{q}-{prev_yr}"]
+            for col in ordered_columns:
+                curr = q_totals[curr_k].get(col)
+                prev = q_totals[prev_k].get(col)
+                if curr is not None and prev is not None and abs(prev) > 1e-9:
+                    row.append((curr / prev) - 1.0)   # decimal: 0.075 → displayed as 7.5%
+                else:
+                    row.append(None)
+            qoq_rows.append(row)
+
+    # ── 3. Annual YoY% rows (full calendar year) ────────────────────────
+    all_years = sorted(y_totals)
+    yoy_rows  = []
+    for i in range(1, len(all_years)):
+        yr, prev_yr = all_years[i], all_years[i - 1]
+        row = [f"{yr} vs {prev_yr}"]
+        for col in ordered_columns:
+            curr = y_totals[yr].get(col)
+            prev = y_totals[prev_yr].get(col)
+            if curr is not None and prev is not None and abs(prev) > 1e-9:
+                row.append((curr / prev) - 1.0)
+            else:
+                row.append(None)
+        yoy_rows.append(row)
+
+    if not qoq_rows and not yoy_rows:
+        return
+
+    # ── 4. Formats ───────────────────────────────────────────────────────
+    n_cols      = len(ordered_columns) + 1   # label col + data cols
+    hdr_fmt     = workbook.add_format({
+        "bold": True, "bg_color": "#D9D9D9", "border": 1, "align": "center"
+    })
+    section_fmt = workbook.add_format({
+        "bold": True, "bg_color": "#4472C4", "font_color": "white", "border": 1
+    })
+    label_fmt   = workbook.add_format({"bold": True, "border": 1})
+    empty_fmt   = workbook.add_format({"border": 1})
+    pct_pos_fmt = workbook.add_format({"num_format": "0.0%", "bg_color": "#E2EFDA", "border": 1})
+    pct_neg_fmt = workbook.add_format({"num_format": "0.0%", "bg_color": "#FCE4D6", "border": 1})
+
+    # ── 5. Write worksheet ───────────────────────────────────────────────
+    ws = workbook.add_worksheet(sheet_name)
+    ws.write(0, 0, "Period", hdr_fmt)
+    for ci, col in enumerate(ordered_columns):
+        ws.write(0, ci + 1, col, hdr_fmt)
+
+    cur_row = [1]   # mutable so nested fn can update it
+
+    def _write_section(title, rows):
+        if n_cols > 1:
+            ws.merge_range(cur_row[0], 0, cur_row[0], n_cols - 1, title, section_fmt)
+        else:
+            ws.write(cur_row[0], 0, title, section_fmt)
+        cur_row[0] += 1
+        for row in rows:
+            ws.write(cur_row[0], 0, row[0], label_fmt)
+            for ci, val in enumerate(row[1:]):
+                if val is None:
+                    ws.write(cur_row[0], ci + 1, None, empty_fmt)
+                else:
+                    fmt = pct_pos_fmt if val >= 0 else pct_neg_fmt
+                    ws.write(cur_row[0], ci + 1, val, fmt)
+            cur_row[0] += 1
+        cur_row[0] += 1   # blank separator row
+
+    if qoq_rows:
+        _write_section("Quarterly YoY%  (same quarter, year-over-year)", qoq_rows)
+    if yoy_rows:
+        _write_section("Annual YoY%  (year-over-year)", yoy_rows)
+
+    ws.set_column(0, 0, 25)
+    ws.set_column(1, max(n_cols - 1, 1), 18)
+
+
 def export_forecast_report(
     clean_series_df,
     column,
@@ -93,7 +224,8 @@ def export_forecast_report(
     include_plot=False,
     include_ci=True,
     output_directory="./outputs",
-    plot_directory="./plots"
+    plot_directory="./plots",
+    best_model_name=None,
 ):
     """
     Corporate-ready export.
@@ -226,7 +358,39 @@ def export_forecast_report(
                 for _ci, _val in enumerate(_vals):
                     bt_ws.write(_ri + 1, _ci, _safe_cell_value(_val), _nfmt)
 
-        # Sheet 4: Plot image
+        # Sheet 4: Growth Rates (quarterly YoY% + annual YoY%)
+        _gr_col_data = {column: {}}
+        for _, _row in clean_series_df.dropna(subset=[column]).iterrows():
+            try:
+                _p = pd.to_datetime(_row["Period"])
+                _gr_col_data[column][_p] = {"value": float(_row[column])}
+            except Exception:
+                pass
+        for _, _row in forecast_df.iterrows():
+            try:
+                _p = pd.to_datetime(_row["Period"])
+                _gr_col_data[column][_p] = {"value": float(_row["Forecast"])}
+            except Exception:
+                pass
+        _gr_hist_count = len(clean_series_df.dropna(subset=[column]))
+        _gr_periods = sorted(_gr_col_data[column].keys())
+        # In single-col export: Period=col A (idx 0), values=col B (idx 1)
+        _make_growth_rates_sheet(
+            workbook, _gr_col_data, [column], _gr_periods,
+            data_sheet_name=forecast_sheet,
+            hist_row_count=_gr_hist_count,
+            col_offset=1,
+        )
+
+        # Sheet 5: Model info
+        _info_ws = workbook.add_worksheet("Model Info")
+        _info_ws.write(0, 0, "Column",      _hfmt)
+        _info_ws.write(0, 1, "Best Model",  _hfmt)
+        _info_ws.write(1, 0, column,         _nfmt)
+        _info_ws.write(1, 1, best_model_name or "N/A", _nfmt)
+        _info_ws.set_column(0, 1, 30)
+
+        # Sheet 6: Plot image
         if include_plot:
             ws_plot = workbook.add_worksheet(plot_sheet)
             ws_plot.insert_image("B2", plot_path)
@@ -246,7 +410,8 @@ def export_all_columns_report(
     results: list,
     output_path: str,
     include_ci: bool = True,
-    dataset_last_date=None
+    dataset_last_date=None,
+    best_model_map: dict = None,
 ):
     """
     Writes all column forecasts into a SINGLE Excel workbook with TWO sheets:
@@ -404,5 +569,27 @@ def export_all_columns_report(
             for _ri, _vals in enumerate(bt_all_rows):
                 for _ci, _val in enumerate(_vals):
                     bt_ws.write(_ri + 1, _ci, _safe_cell_value(_val), _nfmt)
+
+        # Sheet 4: Model Info — one row per column
+        _mi_ws = workbook.add_worksheet("Model Info")
+        _mi_ws.write(0, 0, "Column",     _hfmt)
+        _mi_ws.write(0, 1, "Best Model", _hfmt)
+        _bm_map = best_model_map or {}
+        for _ri, _col in enumerate(ordered_columns):
+            _mi_ws.write(_ri + 1, 0, _col,                    _nfmt)
+            _mi_ws.write(_ri + 1, 1, _bm_map.get(_col, "N/A"), _nfmt)
+        _mi_ws.set_column(0, 1, 35)
+
+        # Sheet 5: Growth Rates (quarterly YoY% + annual YoY%)
+        # In multi-col export: Period=col A (idx 0), Col1=col B (idx 1) if no CI,
+        # or col B (idx 1) even with CI (CI cols come after, but first data col is still B).
+        # col_offset=1 correctly references the first value column (B) for Period Used notes.
+        _hist_row_count = len(hist_rows_wide)
+        _make_growth_rates_sheet(
+            workbook, col_data, ordered_columns, sorted_periods,
+            data_sheet_name="Forecast Data",
+            hist_row_count=_hist_row_count,
+            col_offset=1,
+        )
 
     return output_path

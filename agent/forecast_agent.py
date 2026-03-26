@@ -26,6 +26,24 @@ from models.prophet import run_prophet
 from models.stl_ensemble import run_stl_ensemble
 from models.seasonal_linear import run_seasonal_linear
 
+try:
+    from models.lightgbm_model import run_lightgbm
+except ImportError:
+    def run_lightgbm(*a, **k):
+        import pandas as pd, numpy as np
+        return {"summary": pd.DataFrame({"Model":["LightGBM"],"RMSE":[np.inf],"MAPE":[np.inf]}),
+                "forecast": pd.DataFrame(columns=["Future Period Dates","Forecast","Lower_CI","Upper_CI"]),
+                "backtest": pd.DataFrame(columns=["Period","Actual","Predicted"])}
+
+try:
+    from models.smart_ensemble import run_smart_ensemble
+except ImportError:
+    def run_smart_ensemble(*a, **k):
+        import pandas as pd, numpy as np
+        return {"summary": pd.DataFrame({"Model":["SmartEnsemble"],"RMSE":[np.inf],"MAPE":[np.inf]}),
+                "forecast": pd.DataFrame(columns=["Future Period Dates","Forecast","Lower_CI","Upper_CI"]),
+                "backtest": pd.DataFrame(columns=["Period","Actual","Predicted"])}
+
 from agent.horizon import (
     parse_horizon_from_query,
     compute_horizon_from_date
@@ -48,6 +66,8 @@ MODEL_REGISTRY = {
     "Prophet":           run_prophet,
     "STLEnsemble":       run_stl_ensemble,
     "SeasonalLinear":    run_seasonal_linear,
+    "LightGBM":         run_lightgbm,
+    "SmartEnsemble":    run_smart_ensemble,
 }
 
 
@@ -260,7 +280,8 @@ def _run_model_cv(model_name, series_df, column, freq,
                 res = model_fn(train_df, column, h, freq, seasonal_period)
             elif model_name in ["SeasonalNaive"]:
                 res = model_fn(train_df, column, h, freq, seasonal_period)
-            elif model_name == "ETS":
+            elif model_name in ["ETS", "STLEnsemble", "SeasonalLinear",
+                                "LightGBM", "SmartEnsemble"]:
                 res = model_fn(train_df, column, h, freq, seasonal_period)
             else:
                 res = model_fn(train_df, column, h, freq)
@@ -299,9 +320,10 @@ def _run_model_cv(model_name, series_df, column, freq,
 
 # Models grouped by what they capture
 _SEASONAL_MODELS = {"STLEnsemble", "SeasonalLinear", "ETS", "AutoSARIMA",
-                    "SARIMA", "SeasonalAutoARIMA", "SeasonalNaive", "Prophet"}
+                    "SARIMA", "SeasonalAutoARIMA", "SeasonalNaive", "Prophet",
+                    "SmartEnsemble"}
 _TREND_MODELS    = {"ARIMA", "AutoARIMA", "SeasonalLinear", "Prophet",
-                    "STLEnsemble"}
+                    "STLEnsemble", "LightGBM", "SmartEnsemble"}
 
 
 def build_trend_seasonal_blend(series_df, column, comparison_df, freq,
@@ -721,7 +743,7 @@ def run_forecast_pipeline(
         elif name == "ETS":
             return fn(model_df, column, user_forecast_horizon, freq,
                       seasonal_period if allow_seasonal else None)
-        elif name in ["STLEnsemble", "SeasonalLinear"]:
+        elif name in ["STLEnsemble", "SeasonalLinear", "LightGBM", "SmartEnsemble"]:
             return fn(model_df, column, user_forecast_horizon, freq,
                       seasonal_period if allow_seasonal else None)
         elif name == "SeasonalNaive" and allow_seasonal:

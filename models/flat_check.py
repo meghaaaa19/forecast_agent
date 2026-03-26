@@ -46,9 +46,14 @@ import numpy as np
 
 # ── Tuneable thresholds ───────────────────────────────────────────────────────
 _ZERO_THRESHOLD = 0.005   # QoQ/YoY rate within ±0.5% = "zero growth"
-_STD_THRESHOLD  = 0.004   # std of 4 quarterly rates < 0.4% = "constant-rate"
-_CV_THRESHOLD   = 0.10    # CV < 10% = "rates too similar"  (tightened from 0.15)
-_RANGE_RATIO    = 0.10    # fc range < 10% of hist range = "flat line"
+_STD_THRESHOLD  = 0.002   # std of 4 quarterly rates < 0.2% = "constant-rate"
+                          # (relaxed from 0.004 — was falsely rejecting valid
+                          # forecasts with naturally stable seasonal growth)
+_CV_THRESHOLD   = 0.05    # CV < 5% = "rates too similar" (tightened from 0.10 —
+                          # 10% was catching forecasts with real but stable growth)
+_RANGE_RATIO    = 0.05    # fc range < 5% of hist range = "flat line"
+                          # (tightened from 0.10 — was catching low-seasonality
+                          # series that have real but modest variation)
 _EXPLODE_HIGH   = 10.0    # fc value > 10× hist max = explosive
 _EXPLODE_LOW    = 0.10    # fc value < 10% of hist min = implosive
 
@@ -90,15 +95,19 @@ def is_flat_or_constant_rate(fc_vals, hist_series,
             return True
 
     # ── Gate 1: absolute flat-line range ─────────────────────────────────────
+    # Scale the threshold by how many seasonal cycles the forecast covers.
+    # A 12-step forecast naturally has less range than a 60-step one.
     hist_range = float(np.max(hist) - np.min(hist)) if len(hist) >= 2 else 0.0
     fc_range   = float(np.max(fc) - np.min(fc))
-    if hist_range > 1e-9 and (fc_range / hist_range) < _RANGE_RATIO:
+    # For short forecasts (≤12 steps), use a lenient 2% threshold
+    # For longer forecasts use the standard threshold
+    effective_range_ratio = _RANGE_RATIO if len(fc) >= 24 else 0.02
+    if hist_range > 1e-9 and (fc_range / hist_range) < effective_range_ratio:
         return True
 
-    # ── Gate 2: per-year YoY check (NEW — checks EVERY forecast year) ────────
-    # Build a combined timeline: last 12 months of history + full forecast.
-    # For each 12-month forecast window, compare same-quarter to prior window.
-    if len(hist) >= 12 and len(fc) >= 12:
+    # ── Gate 2: per-year YoY check — only for forecasts ≥ 24 steps ──────────
+    # Need at least 2 full years to meaningfully compare YoY.
+    if len(hist) >= 12 and len(fc) >= 24:
         combined = np.concatenate([hist[-12:], fc])
         n_fc_years = len(fc) // 12
         for yr in range(n_fc_years):
@@ -115,16 +124,15 @@ def is_flat_or_constant_rate(fc_vals, hist_series,
                 # (a) All quarters zero-growth
                 if all(abs(r) <= zero_threshold for r in yoy_rates):
                     return True
-                # (b) Constant-rate: std of 4 quarterly rates is tiny
+                # (b) Constant-rate: std of 4 quarterly rates is tiny AND
+                #     the mean rate is near zero.  A model that learned a
+                #     consistent 3% growth should NOT be rejected just
+                #     because all 4 quarters grow at ~3%.
                 r_arr = np.array(yoy_rates)
-                if float(np.std(r_arr)) < std_threshold:
+                r_std = float(np.std(r_arr))
+                r_mean = float(np.mean(np.abs(r_arr)))
+                if r_std < std_threshold and r_mean < zero_threshold * 3:
                     return True
-                # (c) CV too small (rates all same proportion)
-                mean_r = float(np.mean(r_arr))
-                if abs(mean_r) > zero_threshold:
-                    cv = float(np.std(r_arr)) / abs(mean_r)
-                    if cv < cv_threshold:
-                        return True
 
     # ── Gates 3 & 4: rolling QoQ scan across FULL horizon ────────────────────
     q_sums = _quarter_sums(fc)
@@ -144,15 +152,14 @@ def is_flat_or_constant_rate(fc_vals, hist_series,
         # Gate 3: all near-zero
         if all(abs(r) <= zero_threshold for r in window):
             return True
-        # Gate 4: constant-rate (non-zero but all the same)
+        # Gate 4: constant-rate — only fire when rates are near zero
+        # A forecast with stable positive/negative growth is VALID.
         mean_w = float(np.mean(window))
         std_w  = float(np.std(window))
-        if abs(mean_w) <= zero_threshold:
+        abs_mean_w = float(np.mean(np.abs(window)))
+        if abs_mean_w <= zero_threshold:
             continue  # near-zero already handled by Gate 3
-        if std_w < std_threshold:
-            return True
-        cv = std_w / abs(mean_w)
-        if cv < cv_threshold:
+        if std_w < std_threshold and abs_mean_w < zero_threshold * 3:
             return True
 
     return False

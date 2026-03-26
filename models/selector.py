@@ -29,6 +29,31 @@ from models.stl_ensemble import run_stl_ensemble
 from models.seasonal_linear import run_seasonal_linear
 
 try:
+    from models.lightgbm_model import run_lightgbm as _run_lightgbm
+    _LIGHTGBM_AVAILABLE = True
+except ImportError:
+    _LIGHTGBM_AVAILABLE = False
+    def _run_lightgbm(*a, **k):
+        import pandas as pd, numpy as np
+        return {"summary": pd.DataFrame({"Model": ["LightGBM"], "RMSE": [np.inf], "MAPE": [np.inf]}),
+                "forecast": pd.DataFrame(columns=["Future Period Dates","Forecast","Lower_CI","Upper_CI"]),
+                "backtest": pd.DataFrame(columns=["Period","Actual","Predicted"])}
+
+try:
+    from models.smart_ensemble import run_smart_ensemble as _run_smart_ensemble
+    _SMART_ENSEMBLE_AVAILABLE = True
+except ImportError:
+    _SMART_ENSEMBLE_AVAILABLE = False
+    def _run_smart_ensemble(*a, **k):
+        import pandas as pd, numpy as np
+        return {"summary": pd.DataFrame({"Model": ["SmartEnsemble"], "RMSE": [np.inf], "MAPE": [np.inf]}),
+                "forecast": pd.DataFrame(columns=["Future Period Dates","Forecast","Lower_CI","Upper_CI"]),
+                "backtest": pd.DataFrame(columns=["Period","Actual","Predicted"])}
+
+def run_lightgbm(*args, **kwargs): return _run_lightgbm(*args, **kwargs)
+def run_smart_ensemble(*args, **kwargs): return _run_smart_ensemble(*args, **kwargs)
+
+try:
     from models.flat_check import (is_flat_or_constant_rate,
                                    is_explosive,
                                    quarterly_trend_constant)
@@ -93,46 +118,24 @@ MODEL_REGISTRY = {
     "Prophet":           run_prophet,
     "STLEnsemble":       run_stl_ensemble,
     "SeasonalLinear":    run_seasonal_linear,
+    "LightGBM":         run_lightgbm,
+    "SmartEnsemble":    run_smart_ensemble,
 }
 
 
 # ── Model recommendation ──────────────────────────────────────────────────────
 
+# ── Approved model set (user-restricted) ─────────────────────────────────────
+_APPROVED_MODELS = ["LightGBM", "SmartEnsemble", "STLEnsemble"]
+
+
 def recommend_models(diagnostics, allow_seasonal, usable_length, seasonal_period):
     """
-    Return 4 candidate model names based on data diagnostics.
-    Prophet is NOT in the initial candidates — it is triggered lazily.
+    Always returns exactly the three approved models:
+      LightGBM, SmartEnsemble, STLEnsemble
+    All three are run; best by RankMAPE wins.
     """
-    seas          = diagnostics.get("seasonality_strength", 0.0) or 0.0
-    trend         = abs(diagnostics.get("trend_strength",    0.0) or 0.0)
-    is_stationary = diagnostics.get("is_stationary", False)
-    acf_info      = diagnostics.get("acf_info", {})
-    has_seasonal_acf = acf_info.get("has_seasonal_acf", False)
-
-    has_seas = (allow_seasonal and seasonal_period is not None
-                and usable_length >= 2 * seasonal_period)
-
-    if usable_length < 24:
-        return (["ETS","AutoARIMA","AutoSARIMA","ARIMA"] if has_seas
-                else ["ETS","AutoARIMA","ARIMA","AutoSARIMA"])
-
-    if seas > 0.60 and has_seas:
-        return ["STLEnsemble", "SeasonalLinear", "ETS", "AutoSARIMA"]
-
-    if seas > 0.30 and has_seas:
-        return ["STLEnsemble", "ETS", "SeasonalLinear", "AutoSARIMA"]
-
-    if has_seasonal_acf and has_seas:
-        return ["ETS","AutoSARIMA","AutoARIMA","SeasonalAutoARIMA"]
-
-    if trend > 0.50:
-        return (["AutoARIMA","ARIMA","ETS","SeasonalAutoARIMA"] if has_seas
-                else ["AutoARIMA","ARIMA","ETS","AutoSARIMA"])
-
-    if is_stationary:
-        return ["AutoARIMA","ETS","ARIMA","AutoSARIMA"]
-
-    return ["AutoARIMA","ARIMA","ETS","AutoSARIMA"]
+    return list(_APPROVED_MODELS)
 
 
 # ── Flat / explosive detection ────────────────────────────────────────────────
@@ -174,7 +177,7 @@ def _forecast_flatness(forecast_values, hist_values):
 
 # Models too slow or trivially simple to benefit from CV; use their single-split
 # backtest MAPE directly.
-_CV_SKIP_MODELS = {"Prophet", "Naive", "SeasonalNaive"}
+_CV_SKIP_MODELS = {"Prophet", "Naive", "SeasonalNaive", "SmartEnsemble"}
 
 
 def _cv_score(model_name, series_df, column, forecast_horizon,
@@ -209,7 +212,7 @@ def _cv_score(model_name, series_df, column, forecast_horizon,
         fold_df = y_sorted.iloc[:cut].copy().reset_index(drop=True)
         try:
             fn = MODEL_REGISTRY[model_name]
-            if model_name in ("ETS", "STLEnsemble", "SeasonalLinear"):
+            if model_name in ("ETS", "STLEnsemble", "SeasonalLinear", "LightGBM"):
                 res = fn(fold_df, column, cv_win, freq, sp)
             elif model_name in ("SARIMA", "AutoSARIMA"):
                 if sp is None:
@@ -232,9 +235,13 @@ def _is_flat_forecast(forecast_values, hist_values):
     """
     True if forecast is flat, constant-rate, or explosive.
 
-    Gate 1 — IQR-based cyclical variation ratio < 0.20
-    Gate 2 — absolute range < 10% of historical range
+    Gate 1 — IQR-based cyclical variation ratio < 0.02
+    Gate 2 — absolute range < 3% of historical range (very strict — only
+             catches truly flat lines, not low-seasonality series)
     Gate 3+ — full flat_check (per-year YoY, rolling QoQ, explosive)
+
+    NOTE: For short evaluation horizons (< 24 steps), we only check
+    explosiveness.  The QoQ/YoY gates need multiple years of data.
     """
     fc   = np.asarray(forecast_values, dtype=float)
     hist = np.asarray(hist_values,     dtype=float)
@@ -245,11 +252,16 @@ def _is_flat_forecast(forecast_values, hist_values):
     # Explosive is an instant reject
     if is_explosive(fc, hist): return True
 
-    gate1 = _forecast_flatness(fc, hist) < 0.05   # truly horizontal only
+    # For short horizons (evaluation window), only check explosive
+    # The flat_check gates need multi-year data to be meaningful
+    if len(fc) < 24:
+        return False
+
+    gate1 = _forecast_flatness(fc, hist) < 0.02   # truly horizontal only
 
     hist_range = float(np.max(hist) - np.min(hist))
     fc_range   = float(np.max(fc)   - np.min(fc))
-    gate2 = (fc_range / hist_range) < 0.10 if hist_range > 1e-9 else False
+    gate2 = (fc_range / hist_range) < 0.03 if hist_range > 1e-9 else False
 
     gate3 = is_flat_or_constant_rate(fc, hist)
 
@@ -272,7 +284,8 @@ def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
             result = model_fn(series_df, column, forecast_horizon, freq)
         elif model_name in ("SARIMA", "AutoSARIMA"):
             result = model_fn(series_df, column, forecast_horizon, freq, seasonal_period)
-        elif model_name in ("SeasonalNaive", "ETS", "STLEnsemble", "SeasonalLinear"):
+        elif model_name in ("SeasonalNaive", "ETS", "STLEnsemble", "SeasonalLinear",
+                            "LightGBM", "SmartEnsemble"):
             result = model_fn(series_df, column, forecast_horizon, freq, seasonal_period)
         else:
             result = model_fn(series_df, column, forecast_horizon, freq)
@@ -322,16 +335,13 @@ def _run_model_for_selection(model_name, series_df, column, forecast_horizon,
         rank_mape = mape_val
 
         if not forced:
-            if flatness < 0.05 or _quarterly_trend_flat(fc_vals_chk, hist_vals):
+            # Only reject truly flat forecasts for long horizons
+            if len(fc_vals_chk) >= 24 and (flatness < 0.02 or _quarterly_trend_flat(fc_vals_chk, hist_vals)):
                 print(f"   [selector] REJECTED {model_name} (flatness={flatness:.3f})")
                 return None
-            elif flatness < 0.20 and seas_str > 0.20:
-                rank_mape = mape_val * 2.0
-                print(f"   [selector] {model_name}: penalty 2× "
-                      f"(flatness={flatness:.3f}, seas={seas_str:.2f})")
-            elif flatness < 0.40 and seas_str > 0.20:
-                rank_mape = mape_val * 3.0
-                print(f"   [selector] {model_name}: penalty 3× "
+            elif flatness < 0.10 and seas_str > 0.30 and len(fc_vals_chk) >= 24:
+                rank_mape = mape_val * 1.5
+                print(f"   [selector] {model_name}: penalty 1.5× "
                       f"(flatness={flatness:.3f}, seas={seas_str:.2f})")
 
         # ── 3-fold expanding-window cross-validation ──────────────────────────
@@ -389,10 +399,14 @@ def select_and_run_models(series_df, column, forecast_horizon, freq,
                     "STLEnsemble", "SeasonalLinear"):
             return (seasonal_period is not None
                     and usable_length >= 2 * seasonal_period)
+        if name == "LightGBM":
+            return usable_length >= 24
+        if name == "SmartEnsemble":
+            return usable_length >= 24
         return True
 
     eligible = [m for m in candidates if _eligible(m)]
-    for bf in ["AutoARIMA","ETS","ARIMA","AutoSARIMA"]:
+    for bf in _APPROVED_MODELS:
         if len(eligible) >= 3: break
         if bf not in eligible: eligible.append(bf)
 
@@ -413,43 +427,20 @@ def select_and_run_models(series_df, column, forecast_horizon, freq,
                 summary_rows.append(row)
                 results.append(res)
 
-    # ── Prophet trigger ────────────────────────────────────────────────────────
-    all_rejected     = len(results) == 0
-    best_mape_so_far = (float(pd.concat(summary_rows, ignore_index=True)
-                              .sort_values("RankMAPE").iloc[0]["MAPE"])
-                        if summary_rows else np.inf)
-    should_try_prophet = allow_seasonal and (
-        all_rejected or best_mape_so_far > 8.0)
-
-    if should_try_prophet:
-        reason = ("all fast models flat/constant/explosive"
-                  if all_rejected else f"MAPE={best_mape_so_far:.1f}%>8%")
-        try:
-            print(f"   [selector] Trying Prophet ({reason})…")
-            ps = _run_model_for_selection(
-                "Prophet", series_df, column, forecast_horizon,
-                freq, seasonal_period, allow_seasonal, rmse_ref, diagnostics)
-            if ps is not None:
-                p_row, p_res = ps
-                summary_rows.append(p_row)
-                results.append(p_res)
-                print(f"   [selector] Prophet MAPE={float(p_row['MAPE'].iloc[0]):.2f}%")
-        except Exception as _pe:
-            print(f"   [selector] Prophet failed: {_pe}")
-
-    # ── Hard fallback — Prophet first, then ETS/AutoSARIMA ──────────────────────
+    # ── Hard fallback — re-run approved models forced (no flat-rejection) ────
     if not results:
-        print("   [selector] all models rejected — defaulting to Prophet")
-        fallbacks = (["Prophet","ETS","AutoSARIMA"]
-                     if allow_seasonal else ["Prophet","ETS","AutoARIMA"])
-        for fb in fallbacks:
-            if not _eligible(fb): continue
+        print("   [selector] all approved models rejected — retrying forced (no flat check)")
+        for fb in _APPROVED_MODELS:
+            if not _eligible(fb):
+                continue
             scored = _run_model_for_selection(
                 fb, series_df, column, forecast_horizon,
-                freq, seasonal_period, allow_seasonal, rmse_ref, diagnostics)
+                freq, seasonal_period, allow_seasonal, rmse_ref, diagnostics,
+                forced=True)
             if scored is not None:
                 row, res = scored
-                summary_rows.append(row); results.append(res)
+                summary_rows.append(row)
+                results.append(res)
                 break
 
     if not results: return None

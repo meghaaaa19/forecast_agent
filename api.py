@@ -477,6 +477,10 @@ def list_available_models():
         "AutoSARIMA":        "SARIMA with automatic seasonal order selection.",
         "ETS":               "Exponential Smoothing (Holt-Winters) — fast, handles level+trend+seasonality.",
         "Prophet":           "Facebook Prophet — flexible non-linear trend + multiple seasonalities. Slowest.",
+        "STLEnsemble":       "STL decomposition + multi-model trend forecasting with seasonal projection.",
+        "SeasonalLinear":    "Ridge regression with Fourier seasonal features and trend index.",
+        "LightGBM":          "Gradient boosted trees with lag/rolling/calendar features — excellent for non-linear FMCG patterns.",
+        "SmartEnsemble":     "Inverse-MAPE weighted blend of top models — combines trend (ARIMA/LightGBM) + seasonal (ETS/SARIMA) for best accuracy.",
     }
     for name in MODEL_REGISTRY:
         models.append({

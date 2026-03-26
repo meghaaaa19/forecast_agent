@@ -1,14 +1,29 @@
+# Core data
+numpy
 pandas
-openpyxl
-xlsxwriter
+scipy
+
+# Visualisation & export
 matplotlib
+openpyxl
+XlsxWriter
+
+# Forecasting models
 statsmodels
 pmdarima
 prophet
-rapidfuzz
-google-generativeai
-python-dotenv
+lightgbm
+scikit-learn
+
+# API & web
 fastapi
 uvicorn[standard]
 python-multipart
 aiofiles
+starlette
+pydantic
+
+# Utilities
+RapidFuzz
+google-generativeai
+python-dotenv

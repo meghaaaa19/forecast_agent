@@ -1070,11 +1070,17 @@ def run_forecasting_system(
         combined_filename = f"{label}_Forecast_{ts}.xlsx"
         combined_export_path = os.path.join("./outputs", combined_filename)
         print(f"\n📦 Exporting all columns into one Excel file...")
+        _best_model_map = {
+            r["column"]: r["forecast_output"]["best_model_name"]
+            for r in results
+            if "forecast_output" in r and "best_model_name" in r["forecast_output"]
+        }
         export_all_columns_report(
             results=results,
             output_path=combined_export_path,
             include_ci=include_ci,
-            dataset_last_date=last_date
+            dataset_last_date=last_date,
+            best_model_map=_best_model_map,
         )
         print(f"   Exported: {combined_export_path}")
 
